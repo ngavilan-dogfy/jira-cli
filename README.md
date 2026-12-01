@@ -98,13 +98,14 @@ cat spec.md | jira edit PROJ-100 -d -                           # replace descri
 - **`jira batch <action>`** applies a move, an assignment, atomic label updates or a comment concurrently to every key on stdin (skipping TSV headers automatically, with `--dry-run` and `-j/--concurrency`): `jira ls -s "In Review" --plain | jira batch move Done`.
 - **`jira wait KEY --status Done`** blocks until a status is reached (exit `0` matched, `2` timeout, `1` errors).
 
-### Claude Code
+### Agent skill (`/jira`)
 
 ```bash
-jira skill install
+jira skill install                    # installs for all detected agents
+jira skill install --target claude    # or: codex, cursor, antigravity, agents, all
 ```
 
-Installs the `/jira` skill: load tickets with `context`, write in markdown, follow the workflow's transitions, and confirm anything it would otherwise infer. The skill ships inside the binary and is refreshed by `jira update`. [AGENTS.md](AGENTS.md) is the same guidance for any other agent.
+Installs the `/jira` skill (`SKILL.md` + `references/` for progressive disclosure: formatting/mentions, JQL/sprints, and playbooks) with read-only auto-approval in Claude Code. The skill ships inside the binary and is refreshed automatically by `jira update`. [AGENTS.md](AGENTS.md) is the same guidance for any other agent.
 
 ## Scripting
 

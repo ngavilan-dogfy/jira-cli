@@ -890,14 +890,14 @@ func offerSkill() error {
 	if err != nil {
 		return nil
 	}
-	current, _ := os.ReadFile(dest)
-	if string(current) == string(skillMD) {
+	destDir := filepath.Dir(dest)
+	if skillDirCurrent(destDir) {
 		sayOK("Claude Code knows this CLI " + wzMuted.Render("(/jira skill installed)"))
 		return nil
 	}
 	yes := true
 	title := "Teach Claude Code to use this CLI? (/jira skill)"
-	if len(current) > 0 {
+	if _, err := os.Stat(dest); err == nil {
 		title = "Refresh the /jira skill for Claude Code to this version?"
 	}
 	fmt.Println()
@@ -906,13 +906,10 @@ func offerSkill() error {
 		Affirmative("Yes").Negative("No").Value(&yes)); err != nil || !yes {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+	if err := installSkillToDir(destDir); err != nil {
 		return err
 	}
-	if err := os.WriteFile(dest, skillMD, 0o644); err != nil {
-		return err
-	}
-	sayOK("Claude Code skill installed " + wzMuted.Render(tildePath(dest)))
+	sayOK("Claude Code skill installed " + wzMuted.Render(tildePath(destDir)))
 	return nil
 }
 
