@@ -62,11 +62,12 @@ type composerModal struct {
 	ta         textarea.Model
 	edID       string
 	confirming bool
+	mentionIdx int
 	w, h       int
 }
 
 func newCommentModal(ctx *appCtx, key string) modal {
-	ta := newTextarea("Write in markdown: **bold**, `code`, - lists, [links](https://…)")
+	ta := newTextarea("Write in markdown: **bold**, `code`, - lists, @[Name] to mention")
 	return &composerModal{ctx: ctx, key: key, ta: ta, edID: nextEditorID()}
 }
 
@@ -78,7 +79,55 @@ func (m *composerModal) SetSize(w, h int) {
 	m.ta.SetHeight(max(4, min(14, h-14)))
 }
 
-func (m *composerModal) Init() tea.Cmd { return m.ta.Focus() }
+func (m *composerModal) Init() tea.Cmd {
+	if !m.ctx.store.users.loaded && !m.ctx.store.users.loading {
+		return tea.Batch(m.ta.Focus(), cmdFetchUsers(m.ctx))
+	}
+	return m.ta.Focus()
+}
+
+// trailingMention detects a `@query` or `@[query` at the end of text for live
+// mention autocomplete in the comment composer.
+func trailingMention(text string) (start int, query string, ok bool) {
+	at := strings.LastIndexByte(text, '@')
+	if at < 0 {
+		return 0, "", false
+	}
+	if at > 0 {
+		prev := text[at-1]
+		if prev != ' ' && prev != '\n' && prev != '\t' && prev != '(' {
+			return 0, "", false
+		}
+	}
+	rest := text[at+1:]
+	if strings.HasPrefix(rest, "[") {
+		rest = rest[1:]
+	}
+	if strings.ContainsAny(rest, "]\n()") || len(rest) > 40 {
+		return 0, "", false
+	}
+	return at, rest, true
+}
+
+func (m *composerModal) mentionCandidates() ([]jira.UserField, int, bool) {
+	start, query, ok := trailingMention(m.ta.Value())
+	if !ok {
+		return nil, 0, false
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	var out []jira.UserField
+	for _, u := range m.ctx.store.users.val {
+		if q == "" ||
+			strings.Contains(strings.ToLower(u.DisplayName), q) ||
+			strings.Contains(strings.ToLower(u.EmailAddress), q) {
+			out = append(out, u)
+			if len(out) >= 5 {
+				break
+			}
+		}
+	}
+	return out, start, len(out) > 0
+}
 
 func (m *composerModal) Update(msg tea.Msg) (modal, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -107,8 +156,24 @@ func (m *composerModal) Update(msg tea.Msg) (modal, tea.Cmd) {
 			return m, tea.Sequence(closeModal, toastNote("Sending comment…"), cmdComment(m.ctx, m.key, body))
 		case "ctrl+e":
 			return m, openEditor(m.edID, m.key+"-comment", m.ta.Value())
+		case "tab":
+			if cands, start, ok := m.mentionCandidates(); ok {
+				idx := m.mentionIdx % len(cands)
+				u := cands[idx]
+				val := m.ta.Value()
+				m.ta.SetValue(val[:start] + fmt.Sprintf("@[%s](%s) ", u.DisplayName, u.AccountID))
+				m.ta.CursorEnd()
+				m.mentionIdx = 0
+				return m, nil
+			}
+		case "shift+tab":
+			if cands, _, ok := m.mentionCandidates(); ok && len(cands) > 1 {
+				m.mentionIdx = (m.mentionIdx + 1) % len(cands)
+				return m, nil
+			}
 		}
 		m.confirming = false
+		m.mentionIdx = 0
 	}
 	var cmd tea.Cmd
 	m.ta, cmd = m.ta.Update(msg)
@@ -122,10 +187,23 @@ func (m *composerModal) View() string {
 		lines = append(lines, sMuted().Render(trunc(is.Fields.Summary, w-4)), "")
 	}
 	lines = append(lines, m.ta.View(), "")
+	if cands, _, ok := m.mentionCandidates(); ok {
+		idx := m.mentionIdx % len(cands)
+		var parts []string
+		for i, u := range cands {
+			label := "@" + u.DisplayName
+			if i == idx {
+				parts = append(parts, sAccent().Bold(true).Render(label))
+			} else {
+				parts = append(parts, sMuted().Render(label))
+			}
+		}
+		lines = append(lines, trunc(sMuted().Render("tab mention: ")+strings.Join(parts, sFaint().Render(" · ")), w-4))
+	}
 	if m.confirming {
 		lines = append(lines, fg(th.yellow).Render("Discard this comment? esc again to discard, any key to keep writing"))
 	} else {
-		lines = append(lines, hintBar([]hint{{"ctrl+s", "send"}, {"ctrl+e", "open in $EDITOR"}, {"esc", "cancel"}}, w-4))
+		lines = append(lines, hintBar([]hint{{"ctrl+s", "send"}, {"ctrl+e", "open in $EDITOR"}, {"@", "mention"}, {"esc", "cancel"}}, w-4))
 	}
 	return box("Comment on "+m.key, strings.Join(lines, "\n"), w, th.accent)
 }

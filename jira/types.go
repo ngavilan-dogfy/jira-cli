@@ -93,8 +93,9 @@ type IssueTypeField struct {
 }
 
 type UserField struct {
-	DisplayName string `json:"displayName"`
-	AccountID   string `json:"accountId"`
+	DisplayName  string `json:"displayName"`
+	AccountID    string `json:"accountId"`
+	EmailAddress string `json:"emailAddress,omitempty"`
 }
 
 type ParentField struct {

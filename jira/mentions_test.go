@@ -83,3 +83,52 @@ func TestResolveMentionsWithoutMentionsMakesNoRequest(t *testing.T) {
 		t.Fatalf("got %q, err %v, calls %d", got, err, calls)
 	}
 }
+
+func TestResolveMentionsForIssue_RolesAndDisambiguation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/api/3/myself":
+			fmt.Fprint(w, `{"accountId":"me-1","displayName":"Nahuel Gavilan"}`)
+		case "/rest/api/3/issue/PROJ-42":
+			fmt.Fprint(w, `{"key":"PROJ-42","fields":{"assignee":{"accountId":"t1","displayName":"Alan Turing"},"reporter":{"accountId":"g1","displayName":"Grace Hopper"}}}`)
+		case "/rest/api/3/user/search":
+			switch strings.ToLower(r.URL.Query().Get("query")) {
+			case "alan":
+				fmt.Fprint(w, `[{"accountId":"t1","displayName":"Alan Turing","accountType":"atlassian","active":true},
+					{"accountId":"k1","displayName":"Alan Kay","accountType":"atlassian","active":true}]`)
+			case "carlos":
+				fmt.Fprint(w, `[{"accountId":"c1","displayName":"Carlos Dev","accountType":"atlassian","active":true},
+					{"accountId":"c2","displayName":"Carlos Sales","accountType":"atlassian","active":true}]`)
+			case "ada@example.com":
+				fmt.Fprint(w, `[{"accountId":"a1","displayName":"Ada Lovelace","emailAddress":"ada@example.com","accountType":"atlassian","active":true},
+					{"accountId":"a2","displayName":"Ada Other","emailAddress":"other@example.com","accountType":"atlassian","active":true}]`)
+			default:
+				fmt.Fprint(w, `[]`)
+			}
+		case "/rest/api/3/user/assignable/search":
+			// Only Carlos Dev is in project PROJ.
+			fmt.Fprint(w, `[{"accountId":"c1","displayName":"Carlos Dev"}]`)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewBasicClient(srv.URL, "u@x", "tok")
+	got, err := c.ResolveMentionsForIssue("PROJ-42", "cc @[me], @[assignee], @[reporter], @[Alan], @[Carlos], @[ada@example.com]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "cc @[Nahuel Gavilan](me-1), @[Alan Turing](t1), @[Grace Hopper](g1), @[Alan Turing](t1), @[Carlos Dev](c1), @[Ada Lovelace](a1)"
+	if got != want {
+		t.Fatalf("got:\n  %s\nwant:\n  %s", got, want)
+	}
+}
+
+func TestBareMentions(t *testing.T) {
+	md := "Hey @ana and @carlos_dev, email me at ana@example.com, see `@ignored` and @[Real Mention](id1)\n```\n@in_code\n```"
+	got := BareMentions(md)
+	if len(got) != 2 || got[0] != "@ana" || got[1] != "@carlos_dev" {
+		t.Fatalf("BareMentions() = %v, want [@ana @carlos_dev]", got)
+	}
+}
