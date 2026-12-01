@@ -1,12 +1,12 @@
-## What and why
+## Summary
 
-<!-- What changes for someone using the CLI, and why. -->
+-
 
-## How it was tested
+## Checklist
 
-<!-- Tests added, commands tried, screenshots from `jira ui --demo` for UI changes. -->
-
-- [ ] `make check` passes
-- [ ] The title is a Conventional Commit — it becomes the release note
-- [ ] `--help`, the README and the skill are updated if commands or flags changed
-- [ ] No data from a real Jira site in code, tests or screenshots
+- [ ] `make check` passes (vet, tests, build)
+- [ ] `go test -race ./...` passes
+- [ ] New commands/flags support TTY, piped TSV, and `--json`
+- [ ] Issue keys go through `normalizeKey`
+- [ ] Updated `README.md`, `AGENTS.md`, and `cmd/skill_data/SKILL.md` (and `.claude/skills/jira/SKILL.md`) if user-facing behavior changed
+- [ ] No real Jira data in tests or examples
