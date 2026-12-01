@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/ngavilan-dogfy/jira-cli/jira"
 
@@ -57,51 +58,93 @@ Examples:
 			return fmt.Errorf("failed to get issue: %w", err)
 		}
 
-		comments := &jira.CommentsResult{}
+		var (
+			wg             sync.WaitGroup
+			comments       = &jira.CommentsResult{}
+			commentsErr    error
+			history        []jira.Changelog
+			historyErr     error
+			transitions    []jira.Transition
+			transitionsErr error
+			children       []jira.Issue
+			extras         contextExtras
+		)
+
 		if contextCommentsMax != 0 {
-			if comments, err = client.GetComments(key, contextCommentsMax); err != nil {
-				return fmt.Errorf("failed to get comments: %w", err)
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				comments, commentsErr = client.GetComments(key, contextCommentsMax)
+			}()
 		}
 
-		var history []jira.Changelog
 		if contextHistoryMax > 0 {
-			if history, err = client.GetChangelog(key, contextHistoryMax); err != nil {
-				return fmt.Errorf("failed to get history: %w", err)
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				history, historyErr = client.GetChangelog(key, contextHistoryMax)
+			}()
 		}
 
-		transitions, err := client.GetTransitions(key)
-		if err != nil {
-			return fmt.Errorf("failed to get transitions: %w", err)
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			transitions, transitionsErr = client.GetTransitions(key)
+		}()
 
-		var children []jira.Issue
 		if strings.EqualFold(issue.Fields.IssueType.Name, "Epic") {
-			result, err := client.Search(fmt.Sprintf("parent = %s ORDER BY statusCategory ASC, updated DESC", key), 100)
-			if err == nil {
-				children = result.Issues
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if result, err := client.Search(fmt.Sprintf("parent = %s ORDER BY statusCategory ASC, updated DESC", key), 100); err == nil {
+					children = result.Issues
+				}
+			}()
 		}
 
 		// Best-effort enrichment: any of these failing (permissions, no
 		// integration installed...) must not break the context dump.
-		var extras contextExtras
 		if !contextFast {
-			if links, err := client.GetRemoteLinks(key); err == nil {
-				extras.remoteLinks = links
-			}
-			if w, err := client.GetWatchers(key); err == nil {
-				extras.watchers = w
-			}
-			if wl, err := client.GetWorklogs(key, 20); err == nil {
-				extras.worklogs = wl
-			}
-			if issue.ID != "" {
-				if dev, err := client.GetDevStatus(issue.ID); err == nil {
-					extras.dev = dev
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				if links, err := client.GetRemoteLinks(key); err == nil {
+					extras.remoteLinks = links
 				}
+			}()
+			go func() {
+				defer wg.Done()
+				if w, err := client.GetWatchers(key); err == nil {
+					extras.watchers = w
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if wl, err := client.GetWorklogs(key, 20); err == nil {
+					extras.worklogs = wl
+				}
+			}()
+			if issue.ID != "" {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if dev, err := client.GetDevStatus(issue.ID); err == nil {
+						extras.dev = dev
+					}
+				}()
 			}
+		}
+
+		wg.Wait()
+
+		if commentsErr != nil {
+			return fmt.Errorf("failed to get comments: %w", commentsErr)
+		}
+		if historyErr != nil {
+			return fmt.Errorf("failed to get history: %w", historyErr)
+		}
+		if transitionsErr != nil {
+			return fmt.Errorf("failed to get transitions: %w", transitionsErr)
 		}
 
 		if contextJSONFlag {
