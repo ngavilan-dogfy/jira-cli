@@ -1,8 +1,8 @@
 package jira
 
 import (
-	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -10,8 +10,19 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
+
+// ErrPollTimeout is returned (wrapped) by PollStatus when the deadline elapses
+// without reaching any target status.
+var ErrPollTimeout = errors.New("timeout")
+
+// transferClient returns an HTTP client without a short total timeout, for
+// large attachment uploads and downloads, while preserving custom transports.
+func (c *Client) transferClient() *http.Client {
+	return &http.Client{Transport: c.httpClient.Transport}
+}
 
 // AddWatcher subscribes accountID (or the current user if empty) to issue key.
 func (c *Client) AddWatcher(key, accountID string) error {
@@ -20,13 +31,13 @@ func (c *Client) AddWatcher(key, accountID string) error {
 	if accountID != "" {
 		body = accountID
 	}
-	_, err := c.do("POST", "/rest/api/3/issue/"+key+"/watchers", body)
+	_, err := c.do("POST", "/rest/api/3/issue/"+url.PathEscape(key)+"/watchers", body)
 	return err
 }
 
 // RemoveWatcher unsubscribes accountID from issue key.
 func (c *Client) RemoveWatcher(key, accountID string) error {
-	path := "/rest/api/3/issue/" + key + "/watchers"
+	path := "/rest/api/3/issue/" + url.PathEscape(key) + "/watchers"
 	if accountID != "" {
 		path += "?accountId=" + url.QueryEscape(accountID)
 	}
@@ -34,7 +45,8 @@ func (c *Client) RemoveWatcher(key, accountID string) error {
 	return err
 }
 
-// AddAttachment uploads files to an issue. Returns the attachment metadata.
+// AddAttachment streams files to an issue as multipart/form-data without
+// buffering them in RAM. Returns the attachment metadata.
 func (c *Client) AddAttachment(key string, paths []string) ([]Attachment, error) {
 	if c.auth.method == "oauth" {
 		if err := c.ensureValidToken(); err != nil {
@@ -42,28 +54,49 @@ func (c *Client) AddAttachment(key string, paths []string) ([]Attachment, error)
 		}
 	}
 
-	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
+	// Open all files up front so missing/unreadable files fail before sending.
+	files := make([]*os.File, 0, len(paths))
+	closeAll := func() {
+		for _, f := range files {
+			f.Close()
+		}
+	}
 	for _, p := range paths {
 		f, err := os.Open(p)
 		if err != nil {
+			closeAll()
 			return nil, fmt.Errorf("open %s: %w", p, err)
 		}
-		part, err := w.CreateFormFile("file", filepath.Base(p))
-		if err != nil {
-			f.Close()
-			return nil, err
-		}
-		if _, err := io.Copy(part, f); err != nil {
-			f.Close()
-			return nil, err
-		}
-		f.Close()
+		files = append(files, f)
 	}
-	w.Close()
 
-	req, err := http.NewRequest("POST", c.apiURL+"/rest/api/3/issue/"+key+"/attachments", &buf)
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	contentType := mw.FormDataContentType()
+
+	go func() {
+		defer closeAll()
+		for i, f := range files {
+			part, err := mw.CreateFormFile("file", filepath.Base(paths[i]))
+			if err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+			if _, err := io.Copy(part, f); err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+		}
+		if err := mw.Close(); err != nil {
+			pw.CloseWithError(err)
+			return
+		}
+		pw.Close()
+	}()
+
+	req, err := http.NewRequestWithContext(c.ctxOrBg(), "POST", c.apiURL+"/rest/api/3/issue/"+url.PathEscape(key)+"/attachments", pr)
 	if err != nil {
+		pr.Close()
 		return nil, err
 	}
 	if c.auth.method == "oauth" {
@@ -71,12 +104,13 @@ func (c *Client) AddAttachment(key string, paths []string) ([]Attachment, error)
 	} else {
 		req.SetBasicAuth(c.auth.email, c.auth.token)
 	}
-	req.Header.Set("Content-Type", w.FormDataContentType())
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("X-Atlassian-Token", "no-check")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.transferClient().Do(req)
 	if err != nil {
+		pr.Close()
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -86,7 +120,7 @@ func (c *Client) AddAttachment(key string, paths []string) ([]Attachment, error)
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(data))
+		return nil, parseAPIError(resp.StatusCode, data)
 	}
 
 	var atts []Attachment
@@ -95,24 +129,24 @@ func (c *Client) AddAttachment(key string, paths []string) ([]Attachment, error)
 
 // EditComment replaces the body of an existing comment.
 func (c *Client) EditComment(key, commentID, body string) error {
-	adf, err := c.MarkdownToADF(body)
+	adf, err := c.MarkdownToADFForIssue(key, body)
 	if err != nil {
 		return err
 	}
-	_, err = c.do("PUT", "/rest/api/3/issue/"+key+"/comment/"+commentID, map[string]interface{}{"body": adf})
+	_, err = c.do("PUT", "/rest/api/3/issue/"+url.PathEscape(key)+"/comment/"+url.PathEscape(commentID), map[string]interface{}{"body": adf})
 	return err
 }
 
 // DeleteComment removes a comment.
 func (c *Client) DeleteComment(key, commentID string) error {
-	_, err := c.do("DELETE", "/rest/api/3/issue/"+key+"/comment/"+commentID, nil)
+	_, err := c.do("DELETE", "/rest/api/3/issue/"+url.PathEscape(key)+"/comment/"+url.PathEscape(commentID), nil)
 	return err
 }
 
 // GetRemoteLinks returns external links attached to an issue (Confluence
 // pages, web links, integration-created links).
 func (c *Client) GetRemoteLinks(key string) ([]RemoteLink, error) {
-	data, err := c.do("GET", "/rest/api/3/issue/"+key+"/remotelink", nil)
+	data, err := c.do("GET", "/rest/api/3/issue/"+url.PathEscape(key)+"/remotelink", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +156,7 @@ func (c *Client) GetRemoteLinks(key string) ([]RemoteLink, error) {
 
 // GetWatchers returns who watches an issue.
 func (c *Client) GetWatchers(key string) (*WatchersResult, error) {
-	data, err := c.do("GET", "/rest/api/3/issue/"+key+"/watchers", nil)
+	data, err := c.do("GET", "/rest/api/3/issue/"+url.PathEscape(key)+"/watchers", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +169,7 @@ func (c *Client) GetWorklogs(key string, max int) ([]Worklog, error) {
 	if max <= 0 || max > 100 {
 		max = 100
 	}
-	data, err := c.do("GET", fmt.Sprintf("/rest/api/3/issue/%s/worklog?maxResults=%d", key, max), nil)
+	data, err := c.do("GET", fmt.Sprintf("/rest/api/3/issue/%s/worklog?maxResults=%d", url.PathEscape(key), max), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -191,10 +225,10 @@ func (c *Client) GetDevStatus(issueID string) (*DevStatus, error) {
 	}
 
 	fetch := func(dataType string) ([]byte, error) {
-		return c.do("GET", fmt.Sprintf("/rest/dev-status/1.0/issue/detail?issueId=%s&applicationType=GitHub&dataType=%s", issueID, dataType), nil)
+		return c.do("GET", fmt.Sprintf("/rest/dev-status/1.0/issue/detail?issueId=%s&applicationType=GitHub&dataType=%s", url.QueryEscape(issueID), dataType), nil)
 	}
 
-	if data, err := fetch("pullrequest"); err == nil {
+	parsePRs := func(data []byte) {
 		var resp struct {
 			Detail []struct {
 				PullRequests []prJSON `json:"pullRequests"`
@@ -216,7 +250,7 @@ func (c *Client) GetDevStatus(issueID string) (*DevStatus, error) {
 		}
 	}
 
-	if data, err := fetch("branch"); err == nil {
+	parseBranches := func(data []byte) {
 		var resp struct {
 			Detail []struct {
 				Branches []branchJSON `json:"branches"`
@@ -235,7 +269,7 @@ func (c *Client) GetDevStatus(issueID string) (*DevStatus, error) {
 		}
 	}
 
-	if data, err := fetch("repository"); err == nil {
+	parseRepos := func(data []byte) {
 		var resp struct {
 			Detail []struct {
 				Repositories []struct {
@@ -261,10 +295,66 @@ func (c *Client) GetDevStatus(issueID string) (*DevStatus, error) {
 		}
 	}
 
+	// OAuth scopes normally refuse the internal dev-status endpoint; probe once
+	// before fanning out so we don't waste 3 calls on every OAuth request.
+	if c.auth.method == "oauth" {
+		data, err := fetch("pullrequest")
+		if err != nil {
+			return out, nil
+		}
+		parsePRs(data)
+		var wg sync.WaitGroup
+		var branchData, repoData []byte
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			branchData, _ = fetch("branch")
+		}()
+		go func() {
+			defer wg.Done()
+			repoData, _ = fetch("repository")
+		}()
+		wg.Wait()
+		if branchData != nil {
+			parseBranches(branchData)
+		}
+		if repoData != nil {
+			parseRepos(repoData)
+		}
+		return out, nil
+	}
+
+	var wg sync.WaitGroup
+	var prData, branchData, repoData []byte
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		prData, _ = fetch("pullrequest")
+	}()
+	go func() {
+		defer wg.Done()
+		branchData, _ = fetch("branch")
+	}()
+	go func() {
+		defer wg.Done()
+		repoData, _ = fetch("repository")
+	}()
+	wg.Wait()
+	if prData != nil {
+		parsePRs(prData)
+	}
+	if branchData != nil {
+		parseBranches(branchData)
+	}
+	if repoData != nil {
+		parseRepos(repoData)
+	}
+
 	return out, nil
 }
 
-// DownloadAttachment fetches an attachment's binary content to destPath.
+// DownloadAttachment fetches an attachment's binary content to destPath
+// atomically (temp file + rename) without a short total timeout.
 // It goes through the API gateway (works for both OAuth and basic auth);
 // the endpoint redirects to a signed media URL, and Go drops the auth
 // header on the cross-host redirect, which is what the media host expects.
@@ -275,7 +365,7 @@ func (c *Client) DownloadAttachment(attachmentID, destPath string) error {
 		}
 	}
 
-	req, err := http.NewRequest("GET", c.apiURL+"/rest/api/3/attachment/content/"+attachmentID, nil)
+	req, err := http.NewRequestWithContext(c.ctxOrBg(), "GET", c.apiURL+"/rest/api/3/attachment/content/"+url.PathEscape(attachmentID), nil)
 	if err != nil {
 		return err
 	}
@@ -285,7 +375,7 @@ func (c *Client) DownloadAttachment(attachmentID, destPath string) error {
 		req.SetBasicAuth(c.auth.email, c.auth.token)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.transferClient().Do(req)
 	if err != nil {
 		return err
 	}
@@ -296,40 +386,59 @@ func (c *Client) DownloadAttachment(attachmentID, destPath string) error {
 		return fmt.Errorf("download failed (%d): %s", resp.StatusCode, string(body))
 	}
 
-	f, err := os.Create(destPath)
+	dir := filepath.Dir(destPath)
+	tmp, err := os.CreateTemp(dir, ".jira-dl-*.tmp")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			os.Remove(tmpName)
+		}
+	}()
 
-	_, err = io.Copy(f, resp.Body)
-	return err
+	if _, err := io.Copy(tmp, resp.Body); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, destPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
-// GetChangelog returns the history of field changes for an issue.
+// GetChangelog returns the most recent maxResults field-change events for an
+// issue (in chronological order). Jira returns changelog pages oldest-first,
+// so when total > maxResults we jump straight to the tail page.
 func (c *Client) GetChangelog(key string, maxResults int) ([]Changelog, error) {
 	if maxResults <= 0 {
 		maxResults = 50
 	}
-	path := fmt.Sprintf("/rest/api/3/issue/%s/changelog?maxResults=%d", key, maxResults)
-	data, err := c.do("GET", path, nil)
+	vals, total, err := c.GetChangelogPage(key, 0, maxResults)
 	if err != nil {
 		return nil, err
 	}
-	var result struct {
-		Values []Changelog `json:"values"`
+	if total > maxResults {
+		tail, _, err := c.GetChangelogPage(key, total-maxResults, maxResults)
+		if err != nil {
+			return nil, err
+		}
+		return tail, nil
 	}
-	if err := json.Unmarshal(data, &result); err != nil {
-		return nil, err
-	}
-	return result.Values, nil
+	return vals, nil
 }
 
 // GetChangelogPage returns one page of an issue's change history (oldest
 // first, as the API orders it) plus the total number of entries, so callers
 // can jump straight to the most recent page.
 func (c *Client) GetChangelogPage(key string, startAt, maxResults int) ([]Changelog, int, error) {
-	path := fmt.Sprintf("/rest/api/3/issue/%s/changelog?startAt=%d&maxResults=%d", key, startAt, maxResults)
+	path := fmt.Sprintf("/rest/api/3/issue/%s/changelog?startAt=%d&maxResults=%d", url.PathEscape(key), startAt, maxResults)
 	data, err := c.do("GET", path, nil)
 	if err != nil {
 		return nil, 0, err
@@ -347,7 +456,7 @@ func (c *Client) GetChangelogPage(key string, startAt, maxResults int) ([]Change
 // GetProjectStatuses returns the statuses of a project's workflows (the
 // union across issue types), each with its status category.
 func (c *Client) GetProjectStatuses(projectKey string) ([]StatusField, error) {
-	data, err := c.do("GET", "/rest/api/3/project/"+projectKey+"/statuses", nil)
+	data, err := c.do("GET", "/rest/api/3/project/"+url.PathEscape(projectKey)+"/statuses", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -381,6 +490,7 @@ func (c *Client) PollStatus(key string, targets []string, timeout, interval time
 	for _, t := range targets {
 		matchSet[normalizeStatus(t)] = struct{}{}
 	}
+	ctx := c.ctxOrBg()
 
 	for {
 		issue, err := c.GetIssue(key)
@@ -392,9 +502,11 @@ func (c *Client) PollStatus(key string, targets []string, timeout, interval time
 			return cur, nil
 		}
 		if time.Now().After(deadline) {
-			return cur, fmt.Errorf("timeout waiting for %s to reach %v (last status: %s)", key, targets, cur)
+			return cur, fmt.Errorf("%w waiting for %s to reach %v (last status: %s)", ErrPollTimeout, key, targets, cur)
 		}
-		time.Sleep(interval)
+		if err := sleepContext(ctx, interval); err != nil {
+			return cur, err
+		}
 	}
 }
 

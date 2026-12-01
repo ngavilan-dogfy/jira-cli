@@ -1,14 +1,20 @@
 package jira
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestParseAPIError(t *testing.T) {
@@ -263,5 +269,207 @@ func TestTokenRefreshIsSharedAcrossProcesses(t *testing.T) {
 	}
 	if refreshes != 1 {
 		t.Fatalf("expected exactly one refresh, got %d", refreshes)
+	}
+}
+
+func TestParseAPIErrorUTF8Truncation(t *testing.T) {
+	body := strings.Repeat("áéíóúñ🚀", 100)
+	got := parseAPIError(500, []byte(body)).Error()
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncated error is not valid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Fatalf("expected ellipsis suffix, got %q", got)
+	}
+}
+
+func TestSearchRetries5xxOnPOST(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(503)
+			fmt.Fprint(w, "temporary outage")
+			return
+		}
+		fmt.Fprint(w, `{"issues":[{"key":"PROJ-1","fields":{"summary":"ok","status":{"name":"Done"},"issuetype":{"name":"Task"}}}],"isLast":true}`)
+	}))
+	defer srv.Close()
+
+	c := NewBasicClient(srv.URL, "u@x", "tok")
+	res, err := c.Search("project = PROJ", 10)
+	if err != nil {
+		t.Fatalf("Search should retry 503 on POST: %v", err)
+	}
+	if calls != 2 || len(res.Issues) != 1 {
+		t.Fatalf("calls=%d issues=%d, want 2 and 1", calls, len(res.Issues))
+	}
+}
+
+func TestOAuth401ForcesRefreshAndRetries(t *testing.T) {
+	refreshes := 0
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshes++
+		fmt.Fprint(w, `{"access_token":"fresh-at","refresh_token":"fresh-rt","expires_in":3600}`)
+	}))
+	defer authSrv.Close()
+	old := refreshURL
+	refreshURL = authSrv.URL
+	defer func() { refreshURL = old }()
+
+	apiCalls := 0
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls++
+		if r.Header.Get("Authorization") != "Bearer fresh-at" {
+			w.WriteHeader(401)
+			return
+		}
+		fmt.Fprint(w, `{"accountId":"u1","displayName":"Ana"}`)
+	}))
+	defer apiSrv.Close()
+
+	c := NewOAuthClient("cloud", "https://x", "stale-at", "rt-1", "cid", "sec", time.Now().Add(time.Hour), nil)
+	c.apiURL = apiSrv.URL
+	me, err := c.GetMyself()
+	if err != nil {
+		t.Fatalf("expected 401 retry to succeed: %v", err)
+	}
+	if refreshes != 1 || apiCalls != 2 || me.AccountID != "u1" {
+		t.Fatalf("refreshes=%d apiCalls=%d me=%+v", refreshes, apiCalls, me)
+	}
+}
+
+func TestTokenSyncLockFailureFailsClosed(t *testing.T) {
+	c := NewOAuthClient("cloud", "https://x", "old", "rt", "cid", "sec", time.Now().Add(-time.Hour), nil)
+	c.SetTokenSync(&TokenSync{
+		Lock: func() (func(), error) { return nil, errors.New("lock timeout") },
+	})
+	if err := c.ensureValidToken(); err == nil || !strings.Contains(err.Error(), "lock") {
+		t.Fatalf("expected lock error, got %v", err)
+	}
+}
+
+func TestGetProjectsPaginates(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Path != "/rest/api/3/project/search" {
+			w.WriteHeader(404)
+			return
+		}
+		if r.URL.Query().Get("startAt") == "0" {
+			fmt.Fprint(w, `{"values":[{"id":"1","key":"A","name":"Alpha"}],"isLast":false,"total":2}`)
+			return
+		}
+		fmt.Fprint(w, `{"values":[{"id":"2","key":"B","name":"Beta"}],"isLast":true,"total":2}`)
+	}))
+	defer srv.Close()
+
+	c := NewBasicClient(srv.URL, "u@x", "tok")
+	projects, err := c.GetProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || len(projects) != 2 || projects[1].Key != "B" {
+		t.Fatalf("calls=%d projects=%+v", calls, projects)
+	}
+}
+
+func TestGetChangelogFetchesLatestEvents(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("startAt") == "0" {
+			fmt.Fprint(w, `{"total":5,"values":[{"id":"1"},{"id":"2"}]}`)
+			return
+		}
+		if r.URL.Query().Get("startAt") == "3" {
+			fmt.Fprint(w, `{"total":5,"values":[{"id":"4"},{"id":"5"}]}`)
+			return
+		}
+		w.WriteHeader(400)
+	}))
+	defer srv.Close()
+
+	c := NewBasicClient(srv.URL, "u@x", "tok")
+	got, err := c.GetChangelog("PROJ-1", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != "4" || got[1].ID != "5" {
+		t.Fatalf("expected latest events [4,5], got %+v", got)
+	}
+}
+
+func TestAddAndDownloadAttachment(t *testing.T) {
+	var uploaded []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/rest/api/3/issue/PROJ-1/attachments":
+			mr, err := r.MultipartReader()
+			if err != nil {
+				w.WriteHeader(400)
+				return
+			}
+			part, err := mr.NextPart()
+			if err != nil {
+				w.WriteHeader(400)
+				return
+			}
+			uploaded, _ = io.ReadAll(part)
+			fmt.Fprint(w, `[{"id":"att-1","filename":"hello.txt","size":11}]`)
+		case r.Method == "GET" && r.URL.Path == "/rest/api/3/attachment/content/att-1":
+			w.Write(uploaded)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "hello.txt")
+	if err := os.WriteFile(src, []byte("hello world"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	c := NewBasicClient(srv.URL, "u@x", "tok")
+	atts, err := c.AddAttachment("PROJ-1", []string{src})
+	if err != nil || len(atts) != 1 || atts[0].ID != "att-1" {
+		t.Fatalf("AddAttachment = %+v, %v", atts, err)
+	}
+
+	dst := filepath.Join(dir, "out.txt")
+	if err := c.DownloadAttachment("att-1", dst); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(dst)
+	if err != nil || string(data) != "hello world" {
+		t.Fatalf("downloaded = %q, %v", string(data), err)
+	}
+}
+
+func TestPollStatusTimeoutAndCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"key":"PROJ-1","fields":{"status":{"name":"In Progress"}}}`)
+	}))
+	defer srv.Close()
+
+	c := NewBasicClient(srv.URL, "u@x", "tok")
+	_, err := c.PollStatus("PROJ-1", []string{"Done"}, 10*time.Millisecond, 5*time.Millisecond)
+	if !errors.Is(err, ErrPollTimeout) {
+		t.Fatalf("expected ErrPollTimeout, got %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.SetContext(ctx)
+	_, err = c.PollStatus("PROJ-1", []string{"Done"}, time.Minute, time.Second)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestOAuthCallbackPageEscapesHTML(t *testing.T) {
+	out := page("Err", `<script>alert("xss")</script>`)
+	if strings.Contains(out, "<script>") {
+		t.Fatalf("expected HTML to be escaped, got: %s", out)
 	}
 }

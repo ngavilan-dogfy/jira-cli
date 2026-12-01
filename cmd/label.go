@@ -80,7 +80,7 @@ Examples:
 			return fmt.Errorf("failed to get issue: %w", err)
 		}
 
-		var remaining []string
+		remaining := []string{}
 		for _, l := range issue.Fields.Labels {
 			if !contains(toRemove, l) {
 				remaining = append(remaining, l)

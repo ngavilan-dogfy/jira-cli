@@ -2,10 +2,12 @@ package jira
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ type Client struct {
 	browseURL  string
 	httpClient *http.Client
 	auth       authConfig
+	ctx        context.Context
 
 	// tokenMu serializes OAuth token refreshes. The TUI fires requests from
 	// several goroutines at once; without it, an expired token triggers
@@ -42,6 +45,17 @@ func (c *Client) SetTokenSync(s *TokenSync) { c.tokenSync = s }
 // SetTransport sends every request through rt: the demo site answers in
 // memory this way, without a network.
 func (c *Client) SetTransport(rt http.RoundTripper) { c.httpClient.Transport = rt }
+
+// SetContext attaches a base context to the client so in-flight HTTP requests,
+// retry backoffs, and polling can be cancelled (e.g. on Ctrl+C).
+func (c *Client) SetContext(ctx context.Context) { c.ctx = ctx }
+
+func (c *Client) ctxOrBg() context.Context {
+	if c.ctx != nil {
+		return c.ctx
+	}
+	return context.Background()
+}
 
 type authConfig struct {
 	method       string // "basic" or "oauth"
@@ -86,6 +100,10 @@ func NewOAuthClient(cloudID, browseURL, accessToken, refreshToken, clientID, cli
 }
 
 func (c *Client) do(method, path string, body interface{}) ([]byte, error) {
+	return c.doRequest(method, path, body, false)
+}
+
+func (c *Client) doRequest(method, path string, body interface{}, idempotent bool) ([]byte, error) {
 	if c.auth.method == "oauth" {
 		if err := c.ensureValidToken(); err != nil {
 			return nil, err
@@ -103,6 +121,8 @@ func (c *Client) do(method, path string, body interface{}) ([]byte, error) {
 
 	const maxAttempts = 3
 	var lastErr error
+	retried401 := false
+	ctx := c.ctxOrBg()
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		var bodyReader io.Reader
@@ -110,13 +130,15 @@ func (c *Client) do(method, path string, body interface{}) ([]byte, error) {
 			bodyReader = bytes.NewReader(bodyData)
 		}
 
-		req, err := http.NewRequest(method, c.apiURL+path, bodyReader)
+		req, err := http.NewRequestWithContext(ctx, method, c.apiURL+path, bodyReader)
 		if err != nil {
 			return nil, err
 		}
 
+		var usedToken string
 		if c.auth.method == "oauth" {
-			req.Header.Set("Authorization", "Bearer "+c.currentAccessToken())
+			usedToken = c.currentAccessToken()
+			req.Header.Set("Authorization", "Bearer "+usedToken)
 		} else {
 			req.SetBasicAuth(c.auth.email, c.auth.token)
 		}
@@ -135,15 +157,24 @@ func (c *Client) do(method, path string, body interface{}) ([]byte, error) {
 		}
 
 		if resp.StatusCode == 401 && c.auth.method == "oauth" {
+			if !retried401 {
+				retried401 = true
+				if err := c.forceRefreshToken(usedToken); err == nil {
+					attempt-- // don't consume a retry slot on token refresh
+					continue
+				}
+			}
 			return nil, fmt.Errorf("unauthorized — run 'jira setup' to sign in again")
 		}
 
 		// Retry on rate limiting (any method — the request was not processed)
-		// and on server errors for read-only requests.
-		if resp.StatusCode == 429 || (resp.StatusCode >= 500 && method == "GET") {
+		// and on server errors for read-only / idempotent requests.
+		if resp.StatusCode == 429 || (resp.StatusCode >= 500 && (method == "GET" || idempotent)) {
 			lastErr = parseAPIError(resp.StatusCode, respBody)
 			if attempt < maxAttempts-1 {
-				time.Sleep(retryDelay(resp.Header.Get("Retry-After"), attempt))
+				if err := sleepContext(ctx, retryDelay(resp.Header.Get("Retry-After"), attempt)); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			return nil, lastErr
@@ -157,6 +188,25 @@ func (c *Client) do(method, path string, body interface{}) ([]byte, error) {
 	}
 
 	return nil, lastErr
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
 }
 
 // parseAPIError turns Jira's error payload ({"errorMessages":[...],"errors":{...}})
@@ -177,8 +227,8 @@ func parseAPIError(status int, body []byte) error {
 		}
 	}
 	raw := strings.TrimSpace(string(body))
-	if len(raw) > 300 {
-		raw = raw[:300] + "…"
+	if len([]rune(raw)) > 300 {
+		raw = truncateRunes(raw, 300) + "…"
 	}
 	if raw == "" {
 		raw = http.StatusText(status)
@@ -210,23 +260,36 @@ func (c *Client) tokenFresh() bool {
 }
 
 func (c *Client) ensureValidToken() error {
+	return c.refreshToken(false, "")
+}
+
+func (c *Client) forceRefreshToken(failedToken string) error {
+	return c.refreshToken(true, failedToken)
+}
+
+func (c *Client) refreshToken(force bool, failedToken string) error {
 	c.tokenMu.Lock()
 	defer c.tokenMu.Unlock()
 
-	if c.tokenFresh() {
+	if !force && c.tokenFresh() {
 		return nil
+	}
+	if force && failedToken != "" && c.auth.accessToken != failedToken && c.tokenFresh() {
+		return nil // another goroutine already refreshed
 	}
 
 	if s := c.tokenSync; s != nil {
 		if s.Lock != nil {
-			if unlock, err := s.Lock(); err == nil {
-				defer unlock()
+			unlock, err := s.Lock()
+			if err != nil {
+				return fmt.Errorf("could not acquire token refresh lock: %w", err)
 			}
+			defer unlock()
 		}
 		if s.Reload != nil {
 			if at, rt, exp, err := s.Reload(); err == nil && at != "" && rt != "" {
 				c.auth.accessToken, c.auth.refreshToken, c.auth.tokenExpiry = at, rt, exp
-				if c.tokenFresh() {
+				if (!force || at != failedToken) && c.tokenFresh() {
 					return nil // another process refreshed while we waited
 				}
 			}
@@ -293,7 +356,7 @@ func (c *Client) searchPage(jql string, maxResults int, pageToken string) (*Sear
 		body["nextPageToken"] = pageToken
 	}
 
-	data, err := c.do("POST", "/rest/api/3/search/jql", body)
+	data, err := c.doRequest("POST", "/rest/api/3/search/jql", body, true)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +366,7 @@ func (c *Client) searchPage(jql string, maxResults int, pageToken string) (*Sear
 }
 
 func (c *Client) GetIssue(key string) (*Issue, error) {
-	data, err := c.do("GET", "/rest/api/3/issue/"+key, nil)
+	data, err := c.do("GET", "/rest/api/3/issue/"+url.PathEscape(key), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -319,7 +382,7 @@ func (c *Client) GetComments(key string, max int) (*CommentsResult, error) {
 	if max <= 0 || max > 100 {
 		max = 100
 	}
-	data, err := c.do("GET", fmt.Sprintf("/rest/api/3/issue/%s/comment?orderBy=created&maxResults=%d", key, max), nil)
+	data, err := c.do("GET", fmt.Sprintf("/rest/api/3/issue/%s/comment?orderBy=created&maxResults=%d", url.PathEscape(key), max), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -329,16 +392,30 @@ func (c *Client) GetComments(key string, max int) (*CommentsResult, error) {
 }
 
 func (c *Client) AddComment(key, body string) error {
-	adf, err := c.MarkdownToADF(body)
-	if err != nil {
-		return err
-	}
-	_, err = c.do("POST", "/rest/api/3/issue/"+key+"/comment", map[string]interface{}{"body": adf})
+	_, err := c.AddCommentResult(key, body)
 	return err
 }
 
+// AddCommentResult posts a markdown comment (with issue-aware mention
+// resolution) and returns the created comment (including its ID).
+func (c *Client) AddCommentResult(key, body string) (*Comment, error) {
+	adf, err := c.MarkdownToADFForIssue(key, body)
+	if err != nil {
+		return nil, err
+	}
+	data, err := c.do("POST", "/rest/api/3/issue/"+url.PathEscape(key)+"/comment", map[string]interface{}{"body": adf})
+	if err != nil {
+		return nil, err
+	}
+	var created Comment
+	if len(data) > 0 {
+		_ = json.Unmarshal(data, &created)
+	}
+	return &created, nil
+}
+
 func (c *Client) GetTransitions(key string) ([]Transition, error) {
-	data, err := c.do("GET", "/rest/api/3/issue/"+key+"/transitions", nil)
+	data, err := c.do("GET", "/rest/api/3/issue/"+url.PathEscape(key)+"/transitions", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +435,7 @@ func (c *Client) DoTransition(key, transitionID string) error {
 		},
 	}
 
-	_, err := c.do("POST", "/rest/api/3/issue/"+key+"/transitions", body)
+	_, err := c.do("POST", "/rest/api/3/issue/"+url.PathEscape(key)+"/transitions", body)
 	return err
 }
 
@@ -373,13 +450,41 @@ func (c *Client) GetMyself() (*Myself, error) {
 }
 
 func (c *Client) GetProjects() ([]Project, error) {
-	data, err := c.do("GET", "/rest/api/3/project?orderBy=name&maxResults=50", nil)
-	if err != nil {
-		return nil, err
-	}
+	const pageSize = 50
+	var all []Project
+	startAt := 0
 
-	var projects []Project
-	return projects, json.Unmarshal(data, &projects)
+	for {
+		path := fmt.Sprintf("/rest/api/3/project/search?orderBy=name&startAt=%d&maxResults=%d", startAt, pageSize)
+		data, err := c.do("GET", path, nil)
+		if err != nil {
+			if startAt == 0 {
+				// Fallback for older servers or test stubs implementing /rest/api/3/project.
+				legacy, err2 := c.do("GET", "/rest/api/3/project?orderBy=name&maxResults=50", nil)
+				if err2 != nil {
+					return nil, err
+				}
+				var projects []Project
+				return projects, json.Unmarshal(legacy, &projects)
+			}
+			return nil, err
+		}
+
+		var page struct {
+			Values []Project `json:"values"`
+			IsLast bool      `json:"isLast"`
+			Total  int       `json:"total"`
+		}
+		if err := json.Unmarshal(data, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Values...)
+		if page.IsLast || len(page.Values) == 0 || (page.Total > 0 && len(all) >= page.Total) {
+			break
+		}
+		startAt += len(page.Values)
+	}
+	return all, nil
 }
 
 func (c *Client) AssignIssue(key, accountID string) error {
@@ -389,7 +494,7 @@ func (c *Client) AssignIssue(key, accountID string) error {
 	if accountID == "" {
 		body["accountId"] = nil
 	}
-	_, err := c.do("PUT", "/rest/api/3/issue/"+key+"/assignee", body)
+	_, err := c.do("PUT", "/rest/api/3/issue/"+url.PathEscape(key)+"/assignee", body)
 	return err
 }
 
@@ -433,7 +538,7 @@ func (c *Client) GetPriorities() ([]NameField, error) {
 }
 
 func (c *Client) SearchUsers(projectKey string) ([]UserField, error) {
-	data, err := c.do("GET", "/rest/api/3/user/assignable/search?project="+projectKey+"&maxResults=100", nil)
+	data, err := c.do("GET", "/rest/api/3/user/assignable/search?project="+url.QueryEscape(projectKey)+"&maxResults=100", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -443,7 +548,7 @@ func (c *Client) SearchUsers(projectKey string) ([]UserField, error) {
 }
 
 func (c *Client) GetIssueTypes(projectKey string) ([]IssueTypeMeta, error) {
-	data, err := c.do("GET", "/rest/api/3/issue/createmeta/"+projectKey+"/issuetypes", nil)
+	data, err := c.do("GET", "/rest/api/3/issue/createmeta/"+url.PathEscape(projectKey)+"/issuetypes", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -463,12 +568,33 @@ func (c *Client) GetIssueTypes(projectKey string) ([]IssueTypeMeta, error) {
 }
 
 func (c *Client) DeleteIssue(key string) error {
-	_, err := c.do("DELETE", "/rest/api/3/issue/"+key, nil)
+	_, err := c.do("DELETE", "/rest/api/3/issue/"+url.PathEscape(key), nil)
 	return err
 }
 
 func (c *Client) EditIssue(key string, fields map[string]interface{}) error {
-	_, err := c.do("PUT", "/rest/api/3/issue/"+key, map[string]interface{}{"fields": fields})
+	_, err := c.do("PUT", "/rest/api/3/issue/"+url.PathEscape(key), map[string]interface{}{"fields": fields})
+	return err
+}
+
+// UpdateLabels atomically adds and/or removes labels on an issue in a single
+// API call using Jira's update operations (no GET-modify-PUT race).
+func (c *Client) UpdateLabels(key string, add, remove []string) error {
+	ops := make([]map[string]string, 0, len(add)+len(remove))
+	for _, l := range add {
+		ops = append(ops, map[string]string{"add": l})
+	}
+	for _, l := range remove {
+		ops = append(ops, map[string]string{"remove": l})
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+	_, err := c.do("PUT", "/rest/api/3/issue/"+url.PathEscape(key), map[string]interface{}{
+		"update": map[string]interface{}{
+			"labels": ops,
+		},
+	})
 	return err
 }
 

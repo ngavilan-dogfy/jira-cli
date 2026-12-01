@@ -1,10 +1,12 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/ngavilan-dogfy/jira-cli/jira"
 	"github.com/ngavilan-dogfy/jira-cli/ui"
 
 	"github.com/spf13/cobra"
@@ -62,21 +64,24 @@ Examples:
 		elapsed := time.Since(started).Round(time.Second)
 
 		if err != nil {
-			// Timeout — exit code 2 via cobra returning a sentinel
-			if waitJSON {
-				_ = printJSON(map[string]interface{}{
-					"key":     key,
-					"matched": false,
-					"status":  final,
-					"elapsed": elapsed.String(),
-					"error":   err.Error(),
-				})
-			} else if isTTY() {
-				fmt.Println(ui.ErrorStyle.Render(fmt.Sprintf("  TIMEOUT  %s is %q after %s", key, final, elapsed)))
-			} else {
-				fmt.Fprintln(cmd.ErrOrStderr(), err)
+			if errors.Is(err, jira.ErrPollTimeout) {
+				// Timeout — exit code 2 via cobra returning a sentinel
+				if waitJSON {
+					_ = printJSON(map[string]interface{}{
+						"key":     key,
+						"matched": false,
+						"status":  final,
+						"elapsed": elapsed.String(),
+						"error":   err.Error(),
+					})
+				} else if isTTY() {
+					fmt.Println(ui.ErrorStyle.Render(fmt.Sprintf("  TIMEOUT  %s is %q after %s", key, final, elapsed)))
+				} else {
+					fmt.Fprintln(cmd.ErrOrStderr(), err)
+				}
+				return errTimeout
 			}
-			return errTimeout
+			return err
 		}
 
 		if waitJSON {

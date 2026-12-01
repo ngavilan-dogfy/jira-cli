@@ -534,12 +534,13 @@ func (w *wizard) signInOAuth() error {
 	}
 	secret := config.GlobalClientSecret()
 
-	authURL, resultCh, errCh, err := jira.OAuthLogin(clientID, secret)
+	authURL, resultCh, errCh, cancelLogin, err := jira.OAuthLogin(clientID, secret)
 	if err != nil {
 		sayFail("Couldn't start the browser login: "+err.Error(),
 			"Another 'jira setup' may be waiting on the same port — close it and try again.")
 		return errSwitchMethod
 	}
+	defer cancelLogin()
 	openURL(authURL)
 	sayInfo("Your browser opened Atlassian's login — approve access there.")
 	sayInfo(wzMuted.Render("Didn't open? Copy this into your browser: ") + authURL)
