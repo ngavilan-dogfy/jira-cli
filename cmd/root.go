@@ -1,12 +1,15 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ngavilan-dogfy/jira-cli/config"
@@ -18,8 +21,9 @@ import (
 )
 
 var (
-	cfg    *config.Profile
-	client *jira.Client
+	cfg         *config.Profile
+	client      *jira.Client
+	profileFlag string
 )
 
 var rootCmd = &cobra.Command{
@@ -72,13 +76,27 @@ Keep it working:
 		return welcome(cmd)
 	},
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		cfg, _ = config.LoadActive()
+		if profileFlag != "" {
+			if err := config.ValidateProfileName(profileFlag); err != nil {
+				return err
+			}
+		}
+		config.SetOverrideProfile(profileFlag)
+
+		var loadErr error
+		cfg, loadErr = config.LoadActive()
 		if cfg != nil && cfg.IsAuthenticated() {
 			client = buildClient(cfg)
+			client.SetContext(cmd.Context())
 			return nil
 		}
 		if !needsAuth(cmd) {
 			return nil
+		}
+		// If an explicit profile was requested via --profile or JIRA_PROFILE
+		// and couldn't be loaded, report that directly instead of offering setup.
+		if loadErr != nil && (profileFlag != "" || strings.TrimSpace(os.Getenv("JIRA_PROFILE")) != "") {
+			return loadErr
 		}
 		// Not set up yet: in a terminal, offer the guided setup and then run
 		// the command that was asked for; elsewhere, say exactly what's missing.
@@ -93,6 +111,7 @@ Keep it working:
 			return notSetUpError()
 		}
 		client = buildClient(cfg)
+		client.SetContext(cmd.Context())
 		return nil
 	},
 }
@@ -136,7 +155,9 @@ func buildClient(p *config.Profile) *jira.Client {
 				disk = p
 			}
 			disk.AccessToken, disk.RefreshToken, disk.TokenExpiry = at, rt, p.TokenExpiry
-			config.Save(disk)
+			if err := config.Save(disk); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: could not save refreshed OAuth token: %v\n", err)
+			}
 		},
 	)
 	// Reuse tokens another process just got: Atlassian refresh tokens rotate,
@@ -181,10 +202,16 @@ func notSetUpError() error {
 // command already explained the problem.
 type quietError struct{ error }
 
+func init() {
+	rootCmd.PersistentFlags().StringVar(&profileFlag, "profile", "", "Profile to use for this command (overrides active profile and $JIRA_PROFILE)")
+}
+
 func Execute() {
 	rootCmd.SilenceErrors = true
 	notifier := startNotifier()
-	err := rootCmd.Execute()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	err := rootCmd.ExecuteContext(ctx)
 	if err != nil {
 		var quiet quietError
 		if !errors.As(err, &quiet) {
@@ -195,7 +222,7 @@ func Execute() {
 	if err != nil {
 		// `jira wait` returns errTimeout to signal a distinct exit code so
 		// scripts can tell "no/match within timeout" apart from real failures.
-		if err == errTimeout {
+		if errors.Is(err, errTimeout) {
 			os.Exit(2)
 		}
 		os.Exit(1)

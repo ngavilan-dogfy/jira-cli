@@ -15,6 +15,9 @@ import (
 // (Atlassian refresh tokens rotate: the loser of a race is logged out).
 // It waits up to timeout and returns the function that releases it.
 func LockProfile(name string, timeout time.Duration) (func(), error) {
+	if err := ValidateProfileName(name); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(ProfileDir(), 0o700); err != nil {
 		return nil, err
 	}

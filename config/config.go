@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -31,8 +32,9 @@ type Profile struct {
 	SiteURL string `yaml:"site_url,omitempty"`
 
 	// Settings
-	Project    string `yaml:"project,omitempty"`
-	MaxResults int    `yaml:"max_results,omitempty"`
+	Project    string            `yaml:"project,omitempty"`
+	MaxResults int               `yaml:"max_results,omitempty"`
+	Views      map[string]string `yaml:"views,omitempty"`
 }
 
 func (p *Profile) APIBaseURL() string {
@@ -75,9 +77,32 @@ func profilePath(name string) string {
 	return filepath.Join(ProfileDir(), name+".yaml")
 }
 
+// ValidateProfileName rejects empty names and anything that could escape the
+// profiles directory (path separators, "..", etc.).
+func ValidateProfileName(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid profile name %q", name)
+	}
+	for _, r := range name {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.'
+		if !ok {
+			return fmt.Errorf("invalid profile name %q — use only letters, digits, '-', '_' or '.'", name)
+		}
+	}
+	return nil
+}
+
 // --- active profile ---
 
-func ActiveName() string {
+var overrideProfile string
+
+// SetOverrideProfile pins ActiveName() for this process (used by --profile).
+func SetOverrideProfile(name string) {
+	overrideProfile = strings.TrimSpace(name)
+}
+
+func persistedActiveName() string {
 	data, err := os.ReadFile(activePath())
 	if err != nil {
 		return "default"
@@ -89,7 +114,20 @@ func ActiveName() string {
 	return name
 }
 
+func ActiveName() string {
+	if overrideProfile != "" {
+		return overrideProfile
+	}
+	if env := strings.TrimSpace(os.Getenv("JIRA_PROFILE")); env != "" {
+		return env
+	}
+	return persistedActiveName()
+}
+
 func SetActive(name string) error {
+	if err := ValidateProfileName(name); err != nil {
+		return err
+	}
 	if !Exists(name) {
 		return fmt.Errorf("profile %q does not exist", name)
 	}
@@ -100,6 +138,9 @@ func SetActive(name string) error {
 // --- CRUD ---
 
 func Load(name string) (*Profile, error) {
+	if err := ValidateProfileName(name); err != nil {
+		return nil, err
+	}
 	p := &Profile{Name: name}
 	data, err := os.ReadFile(profilePath(name))
 	if err != nil {
@@ -114,6 +155,12 @@ func Load(name string) (*Profile, error) {
 	return p, nil
 }
 
+func normalizeDomain(domain string) string {
+	domain = strings.TrimSpace(domain)
+	domain = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(domain, "https://"), "http://"), "/")
+	return strings.TrimSuffix(domain, ".atlassian.net")
+}
+
 func LoadActive() (*Profile, error) {
 	migrateOldConfig()
 	name := ActiveName()
@@ -121,20 +168,27 @@ func LoadActive() (*Profile, error) {
 	if err != nil {
 		// No profile on disk: environment variables alone are enough
 		// (CI, containers, agents): JIRA_DOMAIN + JIRA_EMAIL + JIRA_TOKEN.
-		if envP := envProfile(); envP != nil {
-			return envP, nil
+		// Only fall back when no explicit profile override was requested.
+		if overrideProfile == "" && strings.TrimSpace(os.Getenv("JIRA_PROFILE")) == "" {
+			if envP := envProfile(); envP != nil {
+				return envP, nil
+			}
 		}
 		return nil, err
 	}
 
 	if v := os.Getenv("JIRA_DOMAIN"); v != "" {
-		p.Domain = v
+		p.Domain = normalizeDomain(v)
 	}
 	if v := os.Getenv("JIRA_EMAIL"); v != "" {
 		p.Email = v
 	}
 	if v := os.Getenv("JIRA_TOKEN"); v != "" {
 		p.Token = v
+		// Explicit API token in the environment overrides an OAuth profile on disk.
+		if p.Domain != "" && p.Email != "" {
+			p.AuthMethod = "token"
+		}
 	}
 	if v := os.Getenv("JIRA_PROJECT"); v != "" {
 		p.Project = v
@@ -146,6 +200,9 @@ func LoadActive() (*Profile, error) {
 // Save writes the profile atomically (temp file + rename): with several
 // agents running jira at once, a reader must never see a half-written file.
 func Save(p *Profile) error {
+	if err := ValidateProfileName(p.Name); err != nil {
+		return err
+	}
 	os.MkdirAll(ProfileDir(), 0700)
 	data, err := yaml.Marshal(p)
 	if err != nil {
@@ -173,6 +230,9 @@ func Save(p *Profile) error {
 }
 
 func Create(name string) (*Profile, error) {
+	if err := ValidateProfileName(name); err != nil {
+		return nil, err
+	}
 	if Exists(name) {
 		return nil, fmt.Errorf("profile %q already exists", name)
 	}
@@ -184,16 +244,22 @@ func Create(name string) (*Profile, error) {
 }
 
 func Delete(name string) error {
+	if err := ValidateProfileName(name); err != nil {
+		return err
+	}
 	if !Exists(name) {
 		return fmt.Errorf("profile %q not found", name)
 	}
-	if ActiveName() == name {
+	if ActiveName() == name || persistedActiveName() == name {
 		return fmt.Errorf("cannot delete active profile %q — switch first", name)
 	}
 	return os.Remove(profilePath(name))
 }
 
 func Exists(name string) bool {
+	if ValidateProfileName(name) != nil {
+		return false
+	}
 	_, err := os.Stat(profilePath(name))
 	return err == nil
 }
@@ -262,8 +328,10 @@ func (p *Profile) Set(key, value string) error {
 	case "project":
 		p.Project = value
 	case "max_results":
-		n := 20
-		fmt.Sscanf(value, "%d", &n)
+		n, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil || n <= 0 {
+			return fmt.Errorf("max_results must be a positive integer")
+		}
 		p.MaxResults = n
 	case "auth_method":
 		if value != "oauth" && value != "token" {
@@ -354,8 +422,7 @@ func envProfile() *Profile {
 	if domain == "" || email == "" || token == "" {
 		return nil
 	}
-	domain = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(domain, "https://"), "http://"), "/")
-	domain = strings.TrimSuffix(domain, ".atlassian.net")
+	domain = normalizeDomain(domain)
 	return &Profile{
 		Name:       "env",
 		AuthMethod: "token",
