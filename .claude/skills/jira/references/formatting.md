@@ -44,6 +44,12 @@ attachment markers preserved.
 - **Preview before posting**: run `jira comment PROJ-123 --dry-run < note.md`
   to resolve mentions (read-only) and inspect the exact ADF JSON without
   posting.
+- **Replying to a comment**: use `jira comment PROJ-123 --reply <comment-id> "..."`
+  (get `<comment-id>` from the `[id:...]` header in `jira context` or
+  `jira show --json`). The CLI tries native threading via `parentId`; if Jira
+  Cloud REST v3 rejects or strips `parentId`, it automatically quotes the
+  parent comment, links to `?focusedCommentId=<id>`, and `@[mentions]` its
+  author so they are notified.
 - **Attachments with comments**: `jira comment PROJ-123 "See logs" --attach a.log --attach err.png`
   uploads files first (failing fast if any path is invalid) and then posts the
   comment, returning `commentId` and direct `?focusedCommentId=...` URL.

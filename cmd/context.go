@@ -389,11 +389,43 @@ func renderContextMarkdown(issue *jira.Issue, comments *jira.CommentsResult, his
 
 	if comments != nil && len(comments.Comments) > 0 {
 		fmt.Fprintf(&b, "\n## Comments (%d, oldest first)\n", len(comments.Comments))
+		repliesByParent := map[string][]jira.Comment{}
+		byID := map[string]bool{}
 		for _, c := range comments.Comments {
-			fmt.Fprintf(&b, "\n### %s — %s\n\n%s\n",
+			if c.ID != "" {
+				byID[c.ID] = true
+			}
+		}
+		var roots []jira.Comment
+		for _, c := range comments.Comments {
+			if c.ParentID != "" && byID[c.ParentID] {
+				repliesByParent[c.ParentID] = append(repliesByParent[c.ParentID], c)
+			} else {
+				roots = append(roots, c)
+			}
+		}
+		for _, c := range roots {
+			idTag := ""
+			if c.ID != "" {
+				idTag = fmt.Sprintf("[id:%s] ", c.ID)
+			}
+			fmt.Fprintf(&b, "\n### %s%s — %s\n\n%s\n",
+				idTag,
 				c.Author.DisplayName,
 				jira.ParseTime(c.Created).Format("2006-01-02 15:04"),
 				strings.TrimSpace(jira.ADFToText(c.Body)))
+			for _, r := range repliesByParent[c.ID] {
+				ridTag := ""
+				if r.ID != "" {
+					ridTag = fmt.Sprintf("[id:%s] ", r.ID)
+				}
+				fmt.Fprintf(&b, "\n#### ↳ %s%s — %s _(reply to #%s)_\n\n%s\n",
+					ridTag,
+					r.Author.DisplayName,
+					jira.ParseTime(r.Created).Format("2006-01-02 15:04"),
+					c.ID,
+					strings.TrimSpace(jira.ADFToText(r.Body)))
+			}
 		}
 	}
 

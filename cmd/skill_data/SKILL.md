@@ -55,8 +55,11 @@ act or answer. Never mutate Jira on a guess.
 5. **Markdown in, never Jira wiki markup.** Use headings, nested lists,
    `**bold**`, `` `code` ``, tables, panels (`:::info`), and `[text](url)`.
    Mention people with `@[Name]`, `@[email]`, `@[assignee]`, `@[reporter]`, or
-   `@[me]` — never bare `@name` (plain text, notifies nobody). For comments
-   with mentions or complex formatting, verify with `--dry-run` first.
+   `@[me]` — never bare `@name` (plain text, notifies nobody). When replying to
+   a specific comment, ALWAYS use `jira comment KEY --reply <comment-id>` (using
+   the `[id:...]` shown in `jira context`) instead of posting an unlinked
+   top-level comment. For comments with mentions or complex formatting, verify
+   with `--dry-run` first.
 6. **Never invent workflow states or custom fields.** Only transition to names
    listed in `availableTransitions` (stepping through intermediate statuses if
    needed), and look up custom field IDs with `jira fields -q "..." --json`.
@@ -81,6 +84,7 @@ MD
 cat desc.md | jira edit PROJ-123 -d -           # description from stdin
 jira move PROJ-123 "In Progress"                # check availableTransitions first
 jira assign PROJ-123 --me                       # or: jira unassign PROJ-123
+jira comment PROJ-123 --reply 12345 "Done, ready to retest."
 jira comment PROJ-123 --attach trace.png <<'MD'
 Findings — cc @[assignee].
 MD

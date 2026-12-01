@@ -391,6 +391,16 @@ func (c *Client) GetComments(key string, max int) (*CommentsResult, error) {
 	return &result, json.Unmarshal(data, &result)
 }
 
+// GetComment fetches a single comment by ID.
+func (c *Client) GetComment(key, commentID string) (*Comment, error) {
+	data, err := c.do("GET", "/rest/api/3/issue/"+url.PathEscape(key)+"/comment/"+url.PathEscape(commentID), nil)
+	if err != nil {
+		return nil, err
+	}
+	var comment Comment
+	return &comment, json.Unmarshal(data, &comment)
+}
+
 func (c *Client) AddComment(key, body string) error {
 	_, err := c.AddCommentResult(key, body)
 	return err
@@ -412,6 +422,86 @@ func (c *Client) AddCommentResult(key, body string) (*Comment, error) {
 		_ = json.Unmarshal(data, &created)
 	}
 	return &created, nil
+}
+
+// ReplyToComment replies to an existing comment (parentID). It first tries
+// native threading via parentId on POST /comment. If Jira Cloud rejects
+// parentId (400) or silently drops it (returns empty parentId), it falls back
+// gracefully by quoting the parent comment, mentioning its author, and linking
+// to ?focusedCommentId=<parentID>.
+// Returns (createdComment, nativeThreaded, error).
+func (c *Client) ReplyToComment(key, parentID, body string) (*Comment, bool, error) {
+	adf, err := c.MarkdownToADFForIssue(key, body)
+	if err != nil {
+		return nil, false, err
+	}
+
+	payload := map[string]interface{}{
+		"body":     adf,
+		"parentId": parentID,
+	}
+	data, err := c.do("POST", "/rest/api/3/issue/"+url.PathEscape(key)+"/comment", payload)
+	if err == nil {
+		var created Comment
+		if len(data) > 0 {
+			_ = json.Unmarshal(data, &created)
+		}
+		if created.ParentID != "" {
+			return &created, true, nil
+		}
+		// Jira accepted the POST but silently stripped parentId (flat comment).
+		// Enrich the created comment in place with a quote + mention of the parent
+		// so there are no duplicate comments and thread context is preserved.
+		if created.ID != "" {
+			if parent, perr := c.GetComment(key, parentID); perr == nil {
+				quoted := formatQuotedReply(c.BrowseURL(key), parent, body)
+				_ = c.EditComment(key, created.ID, quoted)
+			}
+		}
+		return &created, false, nil
+	}
+
+	// If Jira rejected parentId with 400, fall back to a quoted reply.
+	if !strings.Contains(err.Error(), "jira API error 400") {
+		return nil, false, err
+	}
+	quotedBody := body
+	if parent, perr := c.GetComment(key, parentID); perr == nil {
+		quotedBody = formatQuotedReply(c.BrowseURL(key), parent, body)
+	}
+	created, err := c.AddCommentResult(key, quotedBody)
+	return created, false, err
+}
+
+// formatQuotedReply builds a clean markdown reply quoting a snippet of the
+// parent comment, linking directly to it, and mentioning its author if the
+// reply doesn't already mention them.
+func formatQuotedReply(issueURL string, parent *Comment, reply string) string {
+	var b strings.Builder
+	author := parent.Author.DisplayName
+	if author == "" {
+		author = "comment"
+	}
+	link := fmt.Sprintf("[#%s](%s?focusedCommentId=%s)", parent.ID, issueURL, parent.ID)
+	snippet := strings.TrimSpace(ADFToText(parent.Body))
+	snippet = strings.ReplaceAll(snippet, "\n", " ")
+	if len([]rune(snippet)) > 160 {
+		snippet = truncateRunes(snippet, 160) + "…"
+	}
+	if snippet != "" {
+		fmt.Fprintf(&b, "> **%s** (%s): %s\n\n", author, link, snippet)
+	} else {
+		fmt.Fprintf(&b, "> In reply to **%s** (%s)\n\n", author, link)
+	}
+
+	// Mention the parent author so they get notified, unless already mentioned.
+	if parent.Author.AccountID != "" &&
+		!strings.Contains(reply, parent.Author.AccountID) &&
+		!strings.Contains(strings.ToLower(reply), "@["+strings.ToLower(author)+"]") {
+		fmt.Fprintf(&b, "@[%s](%s) ", author, parent.Author.AccountID)
+	}
+	b.WriteString(reply)
+	return b.String()
 }
 
 func (c *Client) GetTransitions(key string) ([]Transition, error) {

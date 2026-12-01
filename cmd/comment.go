@@ -18,6 +18,7 @@ var (
 	commentFile   string
 	commentEditor bool
 	commentAttach []string
+	commentReply  string
 )
 
 var commentCmd = &cobra.Command{
@@ -47,6 +48,7 @@ Output:
 Examples:
   jira comment PROJ-100                                       # compose in $EDITOR
   jira comment PROJ-100 "Deployed to staging"
+  jira comment PROJ-100 --reply 12345 "Done, ready to retest" # reply in thread (or quoted fallback)
   jira comment 100 "See screenshot" --attach ./error.png
   jira comment PROJ-100 -f release-notes.md
   echo "Automated comment" | jira comment PROJ-100
@@ -101,6 +103,9 @@ Examples:
 				return err
 			}
 			out := map[string]interface{}{"key": key, "commented": false, "body": adf}
+			if commentReply != "" {
+				out["replyTo"] = commentReply
+			}
 			if len(commentAttach) > 0 {
 				out["attachments"] = commentAttach
 			}
@@ -123,7 +128,14 @@ Examples:
 			}
 		}
 
-		created, err := client.AddCommentResult(key, message)
+		var created *jira.Comment
+		var threaded bool
+		var err error
+		if commentReply != "" {
+			created, threaded, err = client.ReplyToComment(key, commentReply, message)
+		} else {
+			created, err = client.AddCommentResult(key, message)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to add comment: %w", err)
 		}
@@ -144,6 +156,10 @@ Examples:
 			if commentID != "" {
 				out["commentId"] = commentID
 			}
+			if commentReply != "" {
+				out["replyTo"] = commentReply
+				out["threaded"] = threaded
+			}
 			if len(uploaded) > 0 {
 				names := make([]string, len(uploaded))
 				for i, a := range uploaded {
@@ -160,6 +176,13 @@ Examples:
 		}
 
 		msg := fmt.Sprintf("  OK  Comment added to %s", key)
+		if commentReply != "" {
+			if threaded {
+				msg = fmt.Sprintf("  OK  Reply added to %s (thread #%s)", key, commentReply)
+			} else {
+				msg = fmt.Sprintf("  OK  Reply added to %s (quoted #%s)", key, commentReply)
+			}
+		}
 		if len(uploaded) > 0 {
 			msg += fmt.Sprintf(" (+%d attachment(s))", len(uploaded))
 		}
@@ -177,5 +200,6 @@ func init() {
 	commentCmd.Flags().StringVarP(&commentFile, "file", "f", "", "Read comment markdown from a file")
 	commentCmd.Flags().BoolVarP(&commentEditor, "editor", "e", false, "Compose comment in $EDITOR")
 	commentCmd.Flags().StringSliceVar(&commentAttach, "attach", nil, "Attach file(s) to the issue alongside the comment (repeatable)")
+	commentCmd.Flags().StringVar(&commentReply, "reply", "", "Reply to a specific comment ID (native thread when supported, else quoted reply + @mention)")
 	rootCmd.AddCommand(commentCmd)
 }

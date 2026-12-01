@@ -473,3 +473,87 @@ func TestOAuthCallbackPageEscapesHTML(t *testing.T) {
 		t.Fatalf("expected HTML to be escaped, got: %s", out)
 	}
 }
+
+func TestCommentUnmarshalFlexibleParentID(t *testing.T) {
+	var c1, c2 Comment
+	if err := json.Unmarshal([]byte(`{"id":"2","parentId":"1"}`), &c1); err != nil || c1.ParentID != "1" {
+		t.Fatalf("string parentId: %+v, %v", c1, err)
+	}
+	if err := json.Unmarshal([]byte(`{"id":"2","parentId":10001}`), &c2); err != nil || c2.ParentID != "10001" {
+		t.Fatalf("numeric parentId: %+v, %v", c2, err)
+	}
+}
+
+func TestReplyToCommentNativeAndFallbacks(t *testing.T) {
+	t.Run("native thread succeeds", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "POST" && r.URL.Path == "/rest/api/3/issue/PROJ-1/comment" {
+				fmt.Fprint(w, `{"id":"200","parentId":"100"}`)
+				return
+			}
+			w.WriteHeader(404)
+		}))
+		defer srv.Close()
+
+		c := NewBasicClient(srv.URL, "u@x", "tok")
+		got, threaded, err := c.ReplyToComment("PROJ-1", "100", "Looks good")
+		if err != nil || !threaded || got.ID != "200" {
+			t.Fatalf("got=%+v threaded=%v err=%v", got, threaded, err)
+		}
+	})
+
+	t.Run("400 on parentId falls back to quoted reply with mention", func(t *testing.T) {
+		var postedBody string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "POST" && r.URL.Path == "/rest/api/3/issue/PROJ-1/comment":
+				raw, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(raw), `"parentId"`) {
+					w.WriteHeader(400)
+					fmt.Fprint(w, `{"errorMessages":["Unexpected field parentId"]}`)
+					return
+				}
+				postedBody = string(raw)
+				fmt.Fprint(w, `{"id":"201"}`)
+			case r.Method == "GET" && r.URL.Path == "/rest/api/3/issue/PROJ-1/comment/100":
+				fmt.Fprint(w, `{"id":"100","author":{"accountId":"ana-1","displayName":"Ana"},"body":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Can you check staging?"}]}]}}`)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewBasicClient(srv.URL, "u@x", "tok")
+		got, threaded, err := c.ReplyToComment("PROJ-1", "100", "Checked, all green.")
+		if err != nil || threaded || got.ID != "201" {
+			t.Fatalf("got=%+v threaded=%v err=%v", got, threaded, err)
+		}
+		if !strings.Contains(postedBody, `"type":"mention"`) || !strings.Contains(postedBody, "focusedCommentId=100") {
+			t.Fatalf("expected quoted fallback with mention + link, got: %s", postedBody)
+		}
+	})
+
+	t.Run("silently stripped parentId enriches comment in place", func(t *testing.T) {
+		edited := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "POST" && r.URL.Path == "/rest/api/3/issue/PROJ-1/comment":
+				fmt.Fprint(w, `{"id":"202"}`) // no parentId returned
+			case r.Method == "GET" && r.URL.Path == "/rest/api/3/issue/PROJ-1/comment/100":
+				fmt.Fprint(w, `{"id":"100","author":{"accountId":"ana-1","displayName":"Ana"},"body":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Original question"}]}]}}`)
+			case r.Method == "PUT" && r.URL.Path == "/rest/api/3/issue/PROJ-1/comment/202":
+				edited = true
+				w.WriteHeader(200)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewBasicClient(srv.URL, "u@x", "tok")
+		got, threaded, err := c.ReplyToComment("PROJ-1", "100", "Done")
+		if err != nil || threaded || got.ID != "202" || !edited {
+			t.Fatalf("got=%+v threaded=%v edited=%v err=%v", got, threaded, edited, err)
+		}
+	})
+}

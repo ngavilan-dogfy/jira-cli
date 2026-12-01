@@ -120,10 +120,11 @@ type attachmentJSON struct {
 }
 
 type showCommentJSON struct {
-	ID      string `json:"id"`
-	Author  string `json:"author"`
-	Body    string `json:"body"`
-	Created string `json:"created"`
+	ID       string `json:"id"`
+	ParentID string `json:"parentId,omitempty"`
+	Author   string `json:"author"`
+	Body     string `json:"body"`
+	Created  string `json:"created"`
 }
 
 // flattenLinks converts raw issuelinks into direction-resolved entries.
@@ -210,10 +211,11 @@ func buildIssueDetailJSON(issue *jira.Issue, comments *jira.CommentsResult) issu
 	if comments != nil {
 		for _, c := range comments.Comments {
 			out.Comments = append(out.Comments, showCommentJSON{
-				ID:      c.ID,
-				Author:  c.Author.DisplayName,
-				Body:    jira.ADFToText(c.Body),
-				Created: c.Created,
+				ID:       c.ID,
+				ParentID: c.ParentID,
+				Author:   c.Author.DisplayName,
+				Body:     jira.ADFToText(c.Body),
+				Created:  c.Created,
 			})
 		}
 	}

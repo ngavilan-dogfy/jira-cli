@@ -3,6 +3,7 @@ package jira
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -127,10 +128,40 @@ type TransitionsResult struct {
 }
 
 type Comment struct {
-	ID      string          `json:"id"`
-	Author  UserField       `json:"author"`
-	Body    json.RawMessage `json:"body"`
-	Created string          `json:"created"`
+	ID       string          `json:"id"`
+	ParentID string          `json:"parentId,omitempty"`
+	Author   UserField       `json:"author"`
+	Body     json.RawMessage `json:"body"`
+	Created  string          `json:"created"`
+}
+
+// UnmarshalJSON accepts parentId as either a JSON string ("10001") or number (10001),
+// as Jira Cloud returns both depending on the endpoint.
+func (c *Comment) UnmarshalJSON(data []byte) error {
+	type alias struct {
+		ID       string          `json:"id"`
+		ParentID json.RawMessage `json:"parentId"`
+		Author   UserField       `json:"author"`
+		Body     json.RawMessage `json:"body"`
+		Created  string          `json:"created"`
+	}
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	c.ID = a.ID
+	c.Author = a.Author
+	c.Body = a.Body
+	c.Created = a.Created
+	if len(a.ParentID) > 0 && string(a.ParentID) != "null" {
+		var s string
+		if json.Unmarshal(a.ParentID, &s) == nil {
+			c.ParentID = s
+		} else {
+			c.ParentID = strings.Trim(string(a.ParentID), `" `)
+		}
+	}
+	return nil
 }
 
 type CommentsResult struct {
