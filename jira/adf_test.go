@@ -1032,3 +1032,115 @@ func TestMarkdownToADF_MentionsAndBareURLs(t *testing.T) {
 		}
 	})
 }
+
+func TestADFToText_PreservesLinksStatusMediaDate(t *testing.T) {
+	raw := json.RawMessage(`{
+		"version": 1,
+		"type": "doc",
+		"content": [
+			{
+				"type": "paragraph",
+				"content": [
+					{"type": "text", "text": "See "},
+					{"type": "text", "text": "dashboard", "marks": [{"type": "link", "attrs": {"href": "https://grafana.example.com"}}]},
+					{"type": "text", "text": " and "},
+					{"type": "text", "text": "https://example.com", "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}]},
+					{"type": "text", "text": " "},
+					{"type": "status", "attrs": {"text": "BLOCKED"}},
+					{"type": "text", "text": " due "},
+					{"type": "date", "attrs": {"timestamp": "1767225600000"}}
+				]
+			},
+			{
+				"type": "mediaSingle",
+				"content": [
+					{"type": "media", "attrs": {"alt": "error.png"}}
+				]
+			}
+		]
+	}`)
+	got := ADFToText(raw)
+	want := "See [dashboard](https://grafana.example.com) and https://example.com [BLOCKED] due 2026-01-01\n\n[attachment: error.png]"
+	if got != want {
+		t.Fatalf("ADFToText()\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+func TestMarkdownToADF_NestedLists(t *testing.T) {
+	input := "- Parent 1\n  - Child 1a\n  - Child 1b\n- Parent 2"
+	doc := MarkdownToADF(input)
+	content := doc["content"].([]map[string]interface{})
+	if len(content) != 1 || content[0]["type"] != "bulletList" {
+		t.Fatalf("expected single top-level bulletList, got: %s", toJSON(content))
+	}
+	items := content[0]["content"].([]map[string]interface{})
+	if len(items) != 2 {
+		t.Fatalf("expected 2 top-level items, got %d: %s", len(items), toJSON(items))
+	}
+	p1Content := items[0]["content"].([]map[string]interface{})
+	if len(p1Content) != 2 || p1Content[1]["type"] != "bulletList" {
+		t.Fatalf("expected nested bulletList inside Parent 1, got: %s", toJSON(p1Content))
+	}
+	children := p1Content[1]["content"].([]map[string]interface{})
+	if len(children) != 2 {
+		t.Fatalf("expected 2 nested children, got %d", len(children))
+	}
+}
+
+func TestMarkdownToADF_MultilineParagraphAndHardBreak(t *testing.T) {
+	input := "Line one of a wrapped\nparagraph continues here.\n\nFirst line  \nSecond line"
+	doc := MarkdownToADF(input)
+	content := doc["content"].([]map[string]interface{})
+	if len(content) != 2 {
+		t.Fatalf("expected 2 paragraphs, got %d: %s", len(content), toJSON(content))
+	}
+	// Second paragraph should contain a hardBreak node
+	p2 := content[1]["content"].([]map[string]interface{})
+	foundBreak := false
+	for _, n := range p2 {
+		if n["type"] == "hardBreak" {
+			foundBreak = true
+		}
+	}
+	if !foundBreak {
+		t.Fatalf("expected hardBreak in second paragraph, got: %s", toJSON(p2))
+	}
+}
+
+func TestMarkdownToADF_UnderscoreItalicAndSnakeCase(t *testing.T) {
+	input := "Use _italic_ and __bold__ but keep foo_bar_baz intact"
+	doc := MarkdownToADF(input)
+	inlines := doc["content"].([]map[string]interface{})[0]["content"].([]map[string]interface{})
+	foundEm, foundStrong, foundSnake := false, false, false
+	for _, n := range inlines {
+		txt, _ := n["text"].(string)
+		marks, _ := n["marks"].([]map[string]interface{})
+		if txt == "italic" && len(marks) == 1 && marks[0]["type"] == "em" {
+			foundEm = true
+		}
+		if txt == "bold" && len(marks) == 1 && marks[0]["type"] == "strong" {
+			foundStrong = true
+		}
+		if txt == " but keep foo_bar_baz intact" && len(marks) == 0 {
+			foundSnake = true
+		}
+	}
+	if !foundEm || !foundStrong || !foundSnake {
+		t.Fatalf("em=%v strong=%v snake=%v in %s", foundEm, foundStrong, foundSnake, toJSON(inlines))
+	}
+}
+
+func TestMarkdownToADF_TableWithEscapedAndCodePipes(t *testing.T) {
+	input := "| Expr | Note |\n|---|---|\n| `a | b` | foo \\| bar |"
+	doc := MarkdownToADF(input)
+	rows := doc["content"].([]map[string]interface{})[0]["content"].([]map[string]interface{})
+	bodyCells := rows[1]["content"].([]map[string]interface{})
+	if len(bodyCells) != 2 {
+		t.Fatalf("expected 2 cells, got %d: %s", len(bodyCells), toJSON(bodyCells))
+	}
+	raw, _ := json.Marshal(doc)
+	text := ADFToText(raw)
+	if text != "Expr | Note\na | b | foo | bar" {
+		t.Fatalf("unexpected table text: %q", text)
+	}
+}

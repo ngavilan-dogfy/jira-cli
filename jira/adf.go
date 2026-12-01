@@ -4,14 +4,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
+
+type adfMark struct {
+	Type  string                 `json:"type"`
+	Attrs map[string]interface{} `json:"attrs"`
+}
 
 type adfNode struct {
 	Type    string                 `json:"type"`
 	Text    string                 `json:"text"`
 	Content []adfNode              `json:"content"`
 	Attrs   map[string]interface{} `json:"attrs"`
+	Marks   []adfMark              `json:"marks"`
 }
 
 // ADFToText converts an Atlassian Document Format JSON blob to plain text.
@@ -65,7 +73,24 @@ func renderNode(node adfNode, indent int) string {
 		sb.WriteString("\n")
 
 	case "text":
-		sb.WriteString(node.Text)
+		href := ""
+		for _, m := range node.Marks {
+			if m.Type == "link" {
+				if h, ok := m.Attrs["href"].(string); ok && h != "" {
+					href = h
+					break
+				}
+			}
+		}
+		if href != "" && strings.TrimSpace(node.Text) != href {
+			if node.Text == "" {
+				sb.WriteString(href)
+			} else {
+				sb.WriteString("[" + node.Text + "](" + href + ")")
+			}
+		} else {
+			sb.WriteString(node.Text)
+		}
 
 	case "hardBreak":
 		sb.WriteString("\n" + prefix)
@@ -139,6 +164,32 @@ func renderNode(node adfNode, indent int) string {
 			sb.WriteString(text)
 		} else if shortName, ok := node.Attrs["shortName"].(string); ok {
 			sb.WriteString(shortName)
+		}
+
+	case "status":
+		if text, ok := node.Attrs["text"].(string); ok && text != "" {
+			sb.WriteString("[" + text + "]")
+		}
+
+	case "date":
+		if ts, ok := node.Attrs["timestamp"].(string); ok {
+			if ms, err := strconv.ParseInt(ts, 10, 64); err == nil {
+				sb.WriteString(time.UnixMilli(ms).UTC().Format("2006-01-02"))
+			}
+		}
+
+	case "mediaSingle", "mediaGroup":
+		for _, child := range node.Content {
+			sb.WriteString(prefix)
+			sb.WriteString(renderNode(child, 0))
+			sb.WriteString("\n")
+		}
+
+	case "media":
+		if alt, ok := node.Attrs["alt"].(string); ok && strings.TrimSpace(alt) != "" {
+			sb.WriteString("[attachment: " + alt + "]")
+		} else {
+			sb.WriteString("[attachment]")
 		}
 
 	case "panel":
@@ -341,43 +392,19 @@ func MarkdownToADF(md string) map[string]interface{} {
 			continue
 		}
 
-		// Ordered list
+		// Ordered list (supports nested sublists)
 		if reOrdered.MatchString(line) {
-			var items []map[string]interface{}
-			for i < len(lines) && reOrdered.MatchString(lines[i]) {
-				text := reOrdered.ReplaceAllString(lines[i], "")
-				items = append(items, map[string]interface{}{
-					"type": "listItem",
-					"content": []map[string]interface{}{
-						{"type": "paragraph", "content": parseInline(text)},
-					},
-				})
-				i++
-			}
-			content = append(content, map[string]interface{}{
-				"type":    "orderedList",
-				"content": items,
-			})
+			block, consumed := parseList(lines[i:], true)
+			content = append(content, block)
+			i += consumed
 			continue
 		}
 
-		// Bullet list
+		// Bullet list (supports nested sublists)
 		if reBullet.MatchString(line) {
-			var items []map[string]interface{}
-			for i < len(lines) && reBullet.MatchString(lines[i]) && !reTaskItem.MatchString(lines[i]) {
-				text := reBullet.ReplaceAllString(lines[i], "")
-				items = append(items, map[string]interface{}{
-					"type": "listItem",
-					"content": []map[string]interface{}{
-						{"type": "paragraph", "content": parseInline(text)},
-					},
-				})
-				i++
-			}
-			content = append(content, map[string]interface{}{
-				"type":    "bulletList",
-				"content": items,
-			})
+			block, consumed := parseList(lines[i:], false)
+			content = append(content, block)
+			i += consumed
 			continue
 		}
 
@@ -387,12 +414,36 @@ func MarkdownToADF(md string) map[string]interface{} {
 			continue
 		}
 
-		// Regular paragraph
+		// Regular paragraph: merge consecutive plain lines into one paragraph
+		// (using hardBreak when a line ends with two spaces or '\').
+		var paraNodes []map[string]interface{}
+		for i < len(lines) {
+			cur := lines[i]
+			if len(paraNodes) > 0 && isBlockStart(lines, i) {
+				break
+			}
+			hardBreak := strings.HasSuffix(cur, "  ") || strings.HasSuffix(cur, "\\")
+			trimmed := cur
+			if strings.HasSuffix(cur, "  ") {
+				trimmed = strings.TrimRight(cur, " ")
+			} else if strings.HasSuffix(cur, "\\") {
+				trimmed = strings.TrimSuffix(cur, "\\")
+			}
+			if len(paraNodes) > 0 {
+				if prevHardBreak := paraNodes[len(paraNodes)-1]["type"] == "hardBreak"; !prevHardBreak {
+					paraNodes = append(paraNodes, textNode(" ", nil))
+				}
+			}
+			paraNodes = append(paraNodes, parseInline(trimmed)...)
+			if hardBreak && i+1 < len(lines) && !isBlockStart(lines, i+1) {
+				paraNodes = append(paraNodes, map[string]interface{}{"type": "hardBreak"})
+			}
+			i++
+		}
 		content = append(content, map[string]interface{}{
 			"type":    "paragraph",
-			"content": parseInline(line),
+			"content": paraNodes,
 		})
-		i++
 	}
 
 	if len(content) == 0 {
@@ -450,16 +501,147 @@ func isTableSeparator(line string) bool {
 	return reTableSep.MatchString(line)
 }
 
-// splitTableRow splits a table row into cell strings, trimming the surrounding pipes.
+func leadingSpaces(line string) int {
+	n := 0
+	for _, r := range line {
+		switch r {
+		case ' ':
+			n++
+		case '\t':
+			n += 2
+		default:
+			return n
+		}
+	}
+	return n
+}
+
+func isListLine(line string) (ordered bool, ok bool) {
+	if reTaskItem.MatchString(line) {
+		return false, false
+	}
+	if reOrdered.MatchString(line) {
+		return true, true
+	}
+	if reBullet.MatchString(line) {
+		return false, true
+	}
+	return false, false
+}
+
+// parseList parses a bullet or ordered list starting at lines[0], recursively
+// nesting indented sublists inside their parent listItem.
+func parseList(lines []string, ordered bool) (map[string]interface{}, int) {
+	baseIndent := leadingSpaces(lines[0])
+	var items []map[string]interface{}
+	i := 0
+
+	for i < len(lines) {
+		ord, ok := isListLine(lines[i])
+		if !ok {
+			break
+		}
+		ind := leadingSpaces(lines[i])
+		if ind < baseIndent {
+			break
+		}
+		if ind > baseIndent {
+			// Indented sublist belongs to the previous listItem.
+			if len(items) == 0 {
+				break
+			}
+			sub, consumed := parseList(lines[i:], ord)
+			prevContent := items[len(items)-1]["content"].([]map[string]interface{})
+			items[len(items)-1]["content"] = append(prevContent, sub)
+			i += consumed
+			continue
+		}
+		if ord != ordered {
+			break
+		}
+		var text string
+		if ordered {
+			text = reOrdered.ReplaceAllString(lines[i], "")
+		} else {
+			text = reBullet.ReplaceAllString(lines[i], "")
+		}
+		items = append(items, map[string]interface{}{
+			"type": "listItem",
+			"content": []map[string]interface{}{
+				{"type": "paragraph", "content": parseInline(text)},
+			},
+		})
+		i++
+	}
+
+	listType := "bulletList"
+	if ordered {
+		listType = "orderedList"
+	}
+	return map[string]interface{}{
+		"type":    listType,
+		"content": items,
+	}, i
+}
+
+// isBlockStart reports whether lines[i] begins a new block construct or blank
+// line that should terminate a multi-line paragraph.
+func isBlockStart(lines []string, i int) bool {
+	line := lines[i]
+	if strings.TrimSpace(line) == "" {
+		return true
+	}
+	if m := rePanelOpen.FindStringSubmatch(line); m != nil {
+		if _, ok := validPanelTypes[strings.ToLower(m[1])]; ok {
+			return true
+		}
+	}
+	if strings.HasPrefix(line, "```") ||
+		reHeading.MatchString(line) ||
+		reHRule.MatchString(strings.TrimSpace(line)) ||
+		strings.HasPrefix(strings.TrimLeft(line, " "), "> ") ||
+		strings.TrimSpace(line) == ">" ||
+		reTaskItem.MatchString(line) ||
+		reOrdered.MatchString(line) ||
+		reBullet.MatchString(line) {
+		return true
+	}
+	if isTableRow(line) && i+1 < len(lines) && isTableSeparator(lines[i+1]) {
+		return true
+	}
+	return false
+}
+
+// splitTableRow splits a table row into cell strings, trimming the surrounding
+// pipes while respecting escaped pipes (\|) and pipes inside inline code (`...`).
 func splitTableRow(line string) []string {
 	t := strings.TrimSpace(line)
 	t = strings.TrimPrefix(t, "|")
 	t = strings.TrimSuffix(t, "|")
-	parts := strings.Split(t, "|")
-	out := make([]string, len(parts))
-	for i, p := range parts {
-		out[i] = strings.TrimSpace(p)
+
+	var out []string
+	var cur strings.Builder
+	inCode := false
+	for i := 0; i < len(t); i++ {
+		ch := t[i]
+		if ch == '\\' && i+1 < len(t) && t[i+1] == '|' && !inCode {
+			cur.WriteByte('|')
+			i++
+			continue
+		}
+		if ch == '`' {
+			inCode = !inCode
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '|' && !inCode {
+			out = append(out, strings.TrimSpace(cur.String()))
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(ch)
 	}
+	out = append(out, strings.TrimSpace(cur.String()))
 	return out
 }
 
@@ -535,17 +717,25 @@ func parseTable(lines []string) (map[string]interface{}, int) {
 var inlineRe = regexp.MustCompile(
 	"`[^`]+`" + // code (highest priority — atomic)
 		`|\*\*(?:[^*]|\*(?:[^*]))+?\*\*` + // bold **...** (non-greedy, allow lone *)
+		`|__(?:[^_]|_(?:[^_]))+?__` + // bold __...__
 		`|~~[^~]+~~` + // strikethrough
 		`|\*[^\s*][^*]*?\*` + // italic *...* (must not start with space)
+		`|_[^\s_][^_]*?_` + // italic _..._ (word-boundary checked below)
 		`|@\[[^\]]+\]\([^)\s]+\)` + // mention @[Name](accountId)
+		`|!\[[^\]]*\]\([^)]+\)` + // image ![alt](url)
 		`|\[[^\]]+\]\([^)]+\)` + // link [text](url)
 		`|https?://[^\s<>]+`, // bare URL
 )
 
 var (
 	linkTokenRe    = regexp.MustCompile(`^\[([^\]]+)\]\(([^)]+)\)$`)
+	imageTokenRe   = regexp.MustCompile(`^!\[([^\]]*)\]\(([^)]+)\)$`)
 	mentionTokenRe = regexp.MustCompile(`^@\[([^\]]+)\]\(([^)\s]+)\)$`)
 )
+
+func isWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
 
 func parseInline(text string) []map[string]interface{} {
 	return parseInlineWithMarks(text, nil)
@@ -567,10 +757,16 @@ func parseInlineWithMarks(text string, inherited []map[string]interface{}) []map
 	cursor := 0
 	for _, m := range matches {
 		start, end := m[0], m[1]
+		tok := text[start:end]
+		// Do not italicize underscores inside identifiers like foo_bar_baz.
+		if strings.HasPrefix(tok, "_") && !strings.HasPrefix(tok, "__") {
+			if (start > 0 && isWordByte(text[start-1])) || (end < len(text) && isWordByte(text[end])) {
+				continue
+			}
+		}
 		if start > cursor {
 			nodes = append(nodes, textNode(text[cursor:start], inherited))
 		}
-		tok := text[start:end]
 		nodes = append(nodes, parseInlineToken(tok, inherited)...)
 		cursor = end
 	}
@@ -590,11 +786,13 @@ func parseInlineToken(tok string, inherited []map[string]interface{}) []map[stri
 		return []map[string]interface{}{
 			textNode(tok[1:len(tok)-1], []map[string]interface{}{{"type": "code"}}),
 		}
-	case strings.HasPrefix(tok, "**") && strings.HasSuffix(tok, "**"):
+	case (strings.HasPrefix(tok, "**") && strings.HasSuffix(tok, "**")) ||
+		(strings.HasPrefix(tok, "__") && strings.HasSuffix(tok, "__")):
 		return parseInlineWithMarks(tok[2:len(tok)-2], appendMark(inherited, "strong"))
 	case strings.HasPrefix(tok, "~~") && strings.HasSuffix(tok, "~~"):
 		return parseInlineWithMarks(tok[2:len(tok)-2], appendMark(inherited, "strike"))
-	case strings.HasPrefix(tok, "*") && strings.HasSuffix(tok, "*"):
+	case (strings.HasPrefix(tok, "*") && strings.HasSuffix(tok, "*")) ||
+		(strings.HasPrefix(tok, "_") && strings.HasSuffix(tok, "_")):
 		return parseInlineWithMarks(tok[1:len(tok)-1], appendMark(inherited, "em"))
 	case strings.HasPrefix(tok, "@["):
 		// A mention is its own node and carries no marks. Names are resolved
@@ -608,6 +806,16 @@ func parseInlineToken(tok string, inherited []map[string]interface{}) []map[stri
 					"text": "@" + mm[1],
 				},
 			}}
+		}
+	case strings.HasPrefix(tok, "!["):
+		if im := imageTokenRe.FindStringSubmatch(tok); im != nil {
+			label := strings.TrimSpace(im[1])
+			if label == "" {
+				label = im[2]
+			}
+			marks := append([]map[string]interface{}{}, inherited...)
+			marks = append(marks, linkMarkFor(im[2]))
+			return []map[string]interface{}{textNode(label, marks)}
 		}
 	case strings.HasPrefix(tok, "http://"), strings.HasPrefix(tok, "https://"):
 		// Inside [text](url) the text is already a link: don't nest another.
