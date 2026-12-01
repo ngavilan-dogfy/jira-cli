@@ -68,17 +68,35 @@ In CI and containers there is nothing to set up — see [Configuration](#configu
 | **Detail** — description, work, comments, sub-tasks, links and history, with the fields on the side. `P` goes to the parent; `⏎` opens a sub-task or link. | <img src="assets/detail.png" width="420" alt="A ticket's detail"> |
 | **Start an agent** — `C` creates a worktree with a `<type>/<KEY>-<slug>` branch off the default branch (or continues the ticket's branch) and opens `claude` in a new iTerm2 tab with the ticket as its first message, without taking your focus. It can also assign the ticket to you and move it to *In Progress*. | <img src="assets/launch.png" width="420" alt="Starting an agent on a ticket"> |
 
-On any screen: `m` move, `c` comment (`Ctrl+E` opens `$EDITOR`), `e` edit fields, `E` edit the description in `$EDITOR`, `i` / `A` assign, `n` / `N` new issue or sub-task, `w` watch, `B` git branch, `y` / `Y` copy key or link, `o` open in the browser. `:` is the command palette — type a key or a number to jump to it — and `?` lists every key.
+On any screen: `m` move, `c` comment (`@` autocompletes project members with `Tab`, `Ctrl+E` opens `$EDITOR`), `e` edit fields, `E` edit the description in `$EDITOR`, `i` / `A` assign, `n` / `N` new issue or sub-task, `w` watch, `B` git branch, `y` / `Y` copy key or link, `o` open in the browser. `:` is the command palette — type a key or a number to jump to it — and `?` lists every key.
 
 The UI paints with your terminal's own colors, remembers your tab, layout and folded groups, and caches each tab so it appears instantly and refreshes in the background.
 
+## Comments, Markdown & Mentions
+
+Write naturally in markdown — `jira` converts it to Atlassian Document Format (ADF) and reads ADF back with links, status lozenges, dates and attachment markers preserved.
+
+```bash
+jira comment PROJ-100                                           # opens $EDITOR
+jira comment PROJ-100 "Fixed in staging" --attach ./trace.png   # comment + attachment
+jira comment PROJ-100 "@[assignee] ready for review [PR #42](https://github.com/org/repo/pull/42)"
+jira comment PROJ-100 --dry-run < note.md                       # preview ADF JSON, post nothing
+jira comment-edit PROJ-100 --last                               # edit your last comment in $EDITOR
+jira edit PROJ-100 -e                                           # edit description in $EDITOR
+cat spec.md | jira edit PROJ-100 -d -                           # replace description from stdin
+```
+
+- **Markdown**: headings, nested bullet/ordered lists, checklists (`- [ ]`), `**bold**` / `__bold__`, `*italic*` / `_italic_`, `~~strike~~`, inline & fenced code, GFM tables (including `\|` and `` `a | b` ``), blockquotes, panels (`:::info`, `:::warning`, `:::note`, `:::success`, `:::error`, `:::tip`) and automatic links for bare URLs.
+- **Smart mentions**: `@[Name]` or `@[email@company.com]` creates a real Jira mention that notifies the person. Role shortcuts **`@[assignee]`**, **`@[reporter]`** and **`@[me]`** work on any issue. Ambiguous names are narrowed using issue participants and project members before failing safely with a candidate list.
+
 ## For agents
 
-- **`jira context KEY`** is built for agents: fields, description, every comment in order, links, sub-tasks, attachments, history, available transitions, epic children, watchers and development info — one call, as markdown ready for a prompt, or `--json`. `--fast` skips the enrichment calls.
+- **`jira context KEY`** is built for agents: fields, description, every comment in order, links, sub-tasks, attachments, recent history, available transitions, epic children, watchers and development info — fetched in parallel in one call, as markdown ready for a prompt, or `--json`. `--fast` skips the enrichment calls.
 - **Keys are forgiving.** `100` means `PROJ-100` in your default project, and a pasted Jira link works wherever a key does: `jira context "https://acme.atlassian.net/browse/OPS-7"`.
 - **`jira export --jql '…' --format md`** turns a whole epic or backlog into one document; `--comments` includes the discussion.
-- **Writing is markdown.** Descriptions and comments are written in markdown and converted to Jira's document format, and read back the same way. `@[Full Name]` mentions a person (they are notified), and a bare URL becomes a link.
-- **`jira batch <action>`** applies a move, an assignment, labels or a comment to every key on stdin; **`jira wait KEY --status Done`** blocks until a status is reached.
+- **Writing is markdown.** Descriptions and comments are written in markdown and converted to Jira's document format, and read back with links preserved. `@[Full Name]`, `@[email]`, `@[assignee]` and `@[reporter]` notify people, and a bare URL becomes a link.
+- **`jira batch <action>`** applies a move, an assignment, atomic label updates or a comment concurrently to every key on stdin (skipping TSV headers automatically, with `--dry-run` and `-j/--concurrency`): `jira ls -s "In Review" --plain | jira batch move Done`.
+- **`jira wait KEY --status Done`** blocks until a status is reached (exit `0` matched, `2` timeout, `1` errors).
 
 ### Claude Code
 
@@ -99,11 +117,20 @@ JSON field names are treated as a public interface: renaming or removing one is 
 
 ## Configuration
 
-**Profiles.** `jira setup --profile work` creates another profile; `jira profile use work` switches to it; `jira profile ls` lists them. `jira config` shows and edits the active one.
+**Profiles.** `jira setup --profile work` creates another profile; `jira profile use work` switches to it; `jira profile ls` lists them. Pass `--profile work` (or set `JIRA_PROFILE=work`) on any command to target a profile without switching the global default. `jira config` shows and edits the active one.
+
+**Sprints & saved views.** Filter the current sprint with `jira ls --sprint current` (or `future`, a sprint ID, or a sprint name). Add a `views:` map to your profile YAML (`~/.config/jira-cli/profiles/<name>.yaml`) to run named JQL queries with `jira ls --view standup`:
+
+```yaml
+views:
+  standup: "assignee = currentUser() AND updated >= -1d ORDER BY updated DESC"
+  blockers: "project = OPS AND priority = Highest AND statusCategory != Done"
+```
 
 | Variable | Effect |
 |---|---|
-| `JIRA_DOMAIN`, `JIRA_EMAIL`, `JIRA_TOKEN` | Sign in with an API token without a profile: the site name (`acme`), your Atlassian email and the token. |
+| `JIRA_PROFILE` | Select a profile for this command without changing `~/.config/jira-cli/active`. |
+| `JIRA_DOMAIN`, `JIRA_EMAIL`, `JIRA_TOKEN` | Sign in with an API token without a profile (or override an OAuth profile in CI): the site name (`acme`), your Atlassian email and the token. |
 | `JIRA_PROJECT` | Default project for short keys and `jira ls`. |
 | `JIRA_REPOS` | Folder with your git checkouts, one level down, for the UI's *Work* tab. |
 | `JIRA_NO_UPDATE_NOTIFIER=1` | Don't mention new releases after commands. |

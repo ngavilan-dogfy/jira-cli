@@ -26,7 +26,9 @@ guidance, with playbooks, as a skill: `jira skill install`.
 ### Reading
 
 ```sh
-jira context PROJ-123 [--json] [--fast]           # one ticket, everything
+jira context PROJ-123 [--json] [--fast]           # one ticket, everything (parallel)
+jira ls --sprint current --json                   # active sprint issues
+jira ls --view standup --json                     # saved JQL view from profile
 jira ls --jql 'assignee = currentUser() AND statusCategory != Done' --json
 jira ls -a --since 7d --json                      # updated recently (30m, 4h, 2w, YYYY-MM-DD)
 jira inbox --since 1d --json                      # what changed in issues I watch, report or own
@@ -44,11 +46,15 @@ jira create "Summary" -t Bug --priority High --parent PROJ-10 -d - --json <<'MD'
 ## Context
 …
 MD
-jira move PROJ-123 "In Review"
-jira comment PROJ-123 <<'MD'
-Findings in **markdown**.
+jira edit PROJ-123 -d - <<'MD'
+Updated description in **markdown**.
 MD
-printf 'PROJ-1\nPROJ-2\n' | jira batch move "Done"
+jira move PROJ-123 "In Review"
+jira comment PROJ-123 --attach trace.png <<'MD'
+Findings in **markdown** — cc @[assignee].
+MD
+jira comment-edit PROJ-123 --last "Updated findings."
+jira ls -s "In Review" --plain | jira batch move "Done" --dry-run
 jira wait PROJ-123 --status Done --timeout 30m    # exit 0 when reached, 2 on timeout
 ```
 

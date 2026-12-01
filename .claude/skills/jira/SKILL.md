@@ -43,9 +43,10 @@ you'd be inferring.
    `[links](url)`; the CLI converts them. Don't write `h2.`, `{code}` or
    `[text|url]`. Give links a readable text (`[PR #12](url)`,
    `[PROJ-7](…/browse/PROJ-7)`) rather than pasting the URL, and mention
-   people with `@[Full Name]` so they are notified: the name must match one
-   person, or nothing is posted and the candidates are listed
-   (`@[Name](accountId)` picks one).
+   people with `@[Full Name]`, `@[email]`, `@[assignee]`, `@[reporter]` or
+   `@[me]` so they are notified: ambiguous names are narrowed by issue
+   participants and project members, and if still ambiguous nothing is posted
+   and the candidates are listed (`@[Name](accountId)` picks one).
 5. **Workflows are strict.** A ticket can only move to the statuses in
    `availableTransitions` (from `context`, or `jira transitions KEY --json`).
    If the target isn't there, step through the intermediate status.
@@ -65,8 +66,11 @@ jira ls -a --since 7d --json          # updated in the last week (30m, 4h, 2w, Y
 jira ls --parent PROJ-10 --json       # an epic's children
 jira ls -a -q "timeout" --json        # free text: summary, description, comments
 jira ls --label backend,urgent --json # any of these labels
+jira ls --sprint current --json       # current sprint (current | future | id | name)
+jira ls --view standup --json         # saved JQL view from profile
 jira ls --assignee none --json        # unassigned (me | none | account id)
 jira ls --jql 'JQL' --json            # anything else
+jira --profile work ls --json         # target another profile without switching default
 jira inbox --since 1d --json          # what changed in issues I watch, report or own
 jira epics --json                     # the project's epics
 jira export --jql 'parent = PROJ-10' --format md --comments   # a whole epic, as markdown
@@ -131,10 +135,11 @@ create them with `--parent EPIC` (`-t Sub-task` for sub-tasks of a story).
 jira move PROJ-123 "In Progress"                  # status (check transitions first)
 jira assign PROJ-123 --me                         # or: jira unassign PROJ-123
 jira edit PROJ-123 --summary "…" --priority High --labels "a,b"
-jira edit PROJ-123 --description "## Context\n…"  # replaces the description
+cat desc.md | jira edit PROJ-123 -d -             # replaces the description from stdin
 jira edit PROJ-123 --due 2026-10-15
-jira comment PROJ-123 "Deployed to staging, ready for QA."
+jira comment PROJ-123 "Deployed to staging, ready for QA." --attach trace.png
 jira comment PROJ-123 --dry-run < note.md         # check mentions and links; posts nothing
+jira comment-edit PROJ-123 --last "Updated note." # edits your most recent comment
 jira label-add PROJ-123 needs-review              # keeps the other labels
 jira link PROJ-123 PROJ-456 --type Blocks
 jira watch PROJ-123                               # or unwatch
@@ -143,9 +148,10 @@ Custom fields: find the id with `jira fields -q "story points" --json`, then
 `jira edit PROJ-123 --field customfield_10016=5` (the value is JSON when it
 parses as JSON: `--field 'customfield_10020={"value":"Platform"}'`).
 
-Many issues at once: keys on stdin, one per line.
+Many issues at once: keys on stdin, one per line (TSV headers are skipped).
 ```bash
-jira ls -s "In Review" --plain | awk '{print $1}' | jira batch move Done
+jira ls -s "In Review" --plain | jira batch move Done --dry-run
+jira ls -s "In Review" --plain | jira batch move Done
 printf 'PROJ-1\nPROJ-2\n' | jira batch comment "Released in 2.4"
 ```
 `batch` prints `OK <key>` or `ERR <key>: <reason>` per issue. List what it
