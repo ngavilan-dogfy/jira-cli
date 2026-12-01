@@ -3,8 +3,11 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
+	"github.com/ngavilan-dogfy/jira-cli/jira"
 	"github.com/ngavilan-dogfy/jira-cli/ui"
 
 	"github.com/spf13/cobra"
@@ -16,6 +19,7 @@ var (
 	editLabels      string
 	editType        string
 	editDescription string
+	editEditor      bool
 	editDue         string
 	editFields      []string
 	editJSON        bool
@@ -28,7 +32,8 @@ var editCmd = &cobra.Command{
 
 Supported fields:
   --summary       Change the issue title/summary
-  --description   Replace the description (supports markdown)
+  --description   Replace the description (markdown; pass '-' to read from stdin)
+  -e, --editor    Edit the issue description in $EDITOR
   --priority      Change priority (Highest, High, Medium, Low, Lowest)
   --labels        Replace all labels (comma-separated)
   --type          Change issue type (Task, Bug, Story, etc.)
@@ -43,7 +48,8 @@ Output:
 
 Examples:
   jira edit PROJ-100 --summary "New title"
-  jira edit PROJ-100 --description "## Context\nNew description with **markdown**"
+  jira edit PROJ-100 -e                                   # edit description in $EDITOR
+  cat desc.md | jira edit PROJ-100 -d -                   # description from stdin
   jira edit PROJ-100 --priority High
   jira edit PROJ-100 --labels "backend,urgent"
   jira edit PROJ-100 --summary "Fix it" --priority High --json
@@ -72,8 +78,32 @@ Examples:
 		if editType != "" {
 			fields["issuetype"] = map[string]string{"name": editType}
 		}
+		if editEditor {
+			issue, err := client.GetIssue(key)
+			if err != nil {
+				return fmt.Errorf("failed to fetch issue: %w", err)
+			}
+			initial := strings.TrimSpace(jira.ADFToText(issue.Fields.Description))
+			edited, err := openInEditor(key+"-desc", initial,
+				"Editing description of "+key+" (lines starting with '# jira:' are ignored)",
+				"Markdown supported · Mention with @[Name], @[assignee], @[reporter]",
+			)
+			if err != nil {
+				return err
+			}
+			if edited != initial {
+				editDescription = edited
+			}
+		}
+		if editDescription == "-" {
+			data, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				return fmt.Errorf("failed to read description from stdin: %w", err)
+			}
+			editDescription = strings.TrimSpace(string(data))
+		}
 		if editDescription != "" {
-			adf, err := client.MarkdownToADF(editDescription)
+			adf, err := client.MarkdownToADFForIssue(key, editDescription)
 			if err != nil {
 				return err
 			}
@@ -123,7 +153,8 @@ Examples:
 
 func init() {
 	editCmd.Flags().StringVar(&editSummary, "summary", "", "New summary/title")
-	editCmd.Flags().StringVar(&editDescription, "description", "", "Replace description (supports markdown)")
+	editCmd.Flags().StringVarP(&editDescription, "description", "d", "", "Replace description in markdown (use '-' to read from stdin)")
+	editCmd.Flags().BoolVarP(&editEditor, "editor", "e", false, "Edit description in $EDITOR")
 	editCmd.Flags().StringVar(&editPriority, "priority", "", "New priority (Highest, High, Medium, Low, Lowest)")
 	editCmd.Flags().StringVar(&editLabels, "labels", "", "Replace labels (comma-separated)")
 	editCmd.Flags().StringVar(&editType, "type", "", "Change issue type")

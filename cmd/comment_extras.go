@@ -6,36 +6,89 @@ import (
 	"os"
 	"strings"
 
+	"github.com/ngavilan-dogfy/jira-cli/jira"
 	"github.com/ngavilan-dogfy/jira-cli/ui"
 
 	"github.com/spf13/cobra"
 )
 
 var (
-	commentEditJSON bool
-	commentRmJSON   bool
+	commentEditJSON   bool
+	commentEditLast   bool
+	commentEditEditor bool
+	commentRmJSON     bool
 )
 
 var commentEditCmd = &cobra.Command{
-	Use:   "comment-edit <issue-key> <comment-id> [message]",
+	Use:   "comment-edit <issue-key> [comment-id] [message]",
 	Short: "Edit an existing comment",
 	Long: `Replace the body of an existing comment.
 
-The new message can be passed as the third argument or piped via stdin.
-Find the comment ID with: jira show <key> --json | jq '.comments[].id'
+Use --last to edit your most recent comment on the issue without looking up
+its ID. In a terminal without a message (or with -e/--editor), opens $EDITOR
+pre-filled with the current comment text.
+
+Find a specific comment ID with: jira show <key> --json | jq '.comments[].id'
 
 Examples:
+  jira comment-edit PROJ-251 --last                           # edit your last comment in $EDITOR
+  jira comment-edit PROJ-251 --last "Updated context"
   jira comment-edit PROJ-251 12345 "Updated context"
   echo "New body" | jira comment-edit PROJ-251 12345`,
-	Args: cobra.RangeArgs(2, 999),
+	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		key := normalizeKey(args[0])
-		commentID := args[1]
+
+		var commentID string
+		var existingBody string
+		var msgArgs []string
+
+		if commentEditLast {
+			me, err := client.GetMyself()
+			if err != nil {
+				return fmt.Errorf("failed to identify current user: %w", err)
+			}
+			comments, err := client.GetComments(key, 100)
+			if err != nil {
+				return fmt.Errorf("failed to fetch comments: %w", err)
+			}
+			for i := len(comments.Comments) - 1; i >= 0; i-- {
+				if comments.Comments[i].Author.AccountID == me.AccountID {
+					commentID = comments.Comments[i].ID
+					existingBody = strings.TrimSpace(jira.ADFToText(comments.Comments[i].Body))
+					break
+				}
+			}
+			if commentID == "" {
+				return fmt.Errorf("no comment by you found on %s", key)
+			}
+			msgArgs = args[1:]
+		} else {
+			if len(args) < 2 {
+				return fmt.Errorf("usage: jira comment-edit <issue-key> <comment-id> [message] (or pass --last)")
+			}
+			commentID = args[1]
+			msgArgs = args[2:]
+		}
 
 		var message string
-		if len(args) >= 3 {
-			message = strings.Join(args[2:], " ")
-		} else {
+		switch {
+		case len(msgArgs) >= 1 && !commentEditEditor:
+			message = strings.Join(msgArgs, " ")
+		case commentEditEditor || (len(msgArgs) == 0 && isTTY()):
+			initial := existingBody
+			if len(msgArgs) >= 1 {
+				initial = strings.Join(msgArgs, " ")
+			}
+			edited, err := openInEditor(key+"-comment-"+commentID, initial,
+				fmt.Sprintf("Editing comment %s on %s (lines starting with '# jira:' are ignored)", commentID, key),
+				"Leave empty to cancel.",
+			)
+			if err != nil {
+				return err
+			}
+			message = edited
+		default:
 			data, err := io.ReadAll(os.Stdin)
 			if err != nil {
 				return fmt.Errorf("failed to read from stdin: %w", err)
@@ -90,6 +143,8 @@ Examples:
 
 func init() {
 	commentEditCmd.Flags().BoolVar(&commentEditJSON, "json", false, "Output as JSON")
+	commentEditCmd.Flags().BoolVar(&commentEditLast, "last", false, "Edit your most recent comment on the issue")
+	commentEditCmd.Flags().BoolVarP(&commentEditEditor, "editor", "e", false, "Edit comment in $EDITOR")
 	commentRmCmd.Flags().BoolVar(&commentRmJSON, "json", false, "Output as JSON")
 	rootCmd.AddCommand(commentEditCmd)
 	rootCmd.AddCommand(commentRmCmd)

@@ -25,7 +25,7 @@ func TestSinceToJQL(t *testing.T) {
 func resetListFlags() {
 	listStatus, listType, listJQL = "", "", ""
 	listLabel, listAssignee, listReporter = "", "", ""
-	listParent, listQuery, listSince = "", "", ""
+	listParent, listQuery, listSince, listProject, listSprint, listView = "", "", "", "", "", ""
 	listAll = false
 }
 
@@ -78,6 +78,11 @@ func TestBuildListJQL(t *testing.T) {
 			setup: func() { listJQL = "labels = foo" },
 			want:  "labels = foo",
 		},
+		{
+			name:  "reserved JQL project key is quoted",
+			setup: func() { listProject = "in"; listAll = true },
+			want:  `project = "IN" ORDER BY statusCategory ASC, updated DESC`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -88,5 +93,40 @@ func TestBuildListJQL(t *testing.T) {
 				t.Errorf("buildListJQL()\n  got:  %s\n  want: %s", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBuildListJQLEmptyProject(t *testing.T) {
+	cfg = &config.Profile{Project: ""}
+	defer func() { cfg = nil; resetListFlags() }()
+
+	resetListFlags()
+	got := buildListJQL()
+	want := "assignee = currentUser() ORDER BY statusCategory ASC, updated DESC"
+	if got != want {
+		t.Errorf("buildListJQL() with empty project = %q, want %q", got, want)
+	}
+
+	listAll = true
+	got = buildListJQL()
+	want = "ORDER BY statusCategory ASC, updated DESC"
+	if got != want {
+		t.Errorf("buildListJQL() with empty project + -a = %q, want %q", got, want)
+	}
+}
+
+func TestSprintToJQL(t *testing.T) {
+	cases := map[string]string{
+		"":          "",
+		"current":   "sprint in openSprints()",
+		"active":    "sprint in openSprints()",
+		"future":    "sprint in futureSprints()",
+		"42":        "sprint = 42",
+		"Sprint 12": `sprint = "Sprint 12"`,
+	}
+	for in, want := range cases {
+		if got := sprintToJQL(in); got != want {
+			t.Errorf("sprintToJQL(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

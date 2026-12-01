@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/ngavilan-dogfy/jira-cli/jira"
 	"github.com/ngavilan-dogfy/jira-cli/ui"
 
 	"github.com/spf13/cobra"
@@ -14,42 +15,72 @@ import (
 var (
 	commentJSON   bool
 	commentDryRun bool
+	commentFile   string
+	commentEditor bool
+	commentAttach []string
 )
 
 var commentCmd = &cobra.Command{
-	Use:   "comment <issue-key> <message>",
+	Use:   "comment <issue-key> [message]",
 	Short: "Add a comment to an issue",
-	Long: `Add a comment to an issue, written in markdown — headings, lists, bold,
-code and links become Jira's own formatting. A bare URL becomes a link.
+	Long: `Add a comment to an issue, written in markdown — headings, lists (including
+nested lists), bold, italic, code, tables, panels and links become Jira's own
+formatting. A bare URL becomes a link.
 
-Mention people with @[Name]: the name is looked up and they are notified.
-It must match exactly one person, or the comment is not posted and the
-candidates are listed. @[Name](accountId) skips the lookup.
+Mention people with @[Name]: the name (or email) is looked up and they are
+notified. Role shortcuts @[assignee], @[reporter] and @[me] also work.
+Ambiguous names are narrowed using issue participants and project members;
+if still ambiguous, the comment is not posted and candidates are listed.
+@[Name](accountId) skips the lookup.
 
-The message can be passed as arguments or piped via stdin.
-When piped, only the issue key is required as an argument.
+Input sources:
+  • inline message argument(s)
+  • -f / --file <path>
+  • piped via stdin
+  • in a terminal with no message (or -e/--editor) → opens $EDITOR
 
 Output:
-  • TTY    → success message
+  • TTY    → success message + direct link to the comment
   • Piped  → just the issue key (for chaining)
-  • --json → {"key":"PROJ-100","commented":true}
+  • --json → {"key":"PROJ-100","commented":true,"commentId":"...","url":"..."}
 
 Examples:
+  jira comment PROJ-100                                       # compose in $EDITOR
   jira comment PROJ-100 "Deployed to staging"
-  jira comment 100 "Fixed in latest commit"
+  jira comment 100 "See screenshot" --attach ./error.png
+  jira comment PROJ-100 -f release-notes.md
   echo "Automated comment" | jira comment PROJ-100
-  git log -1 --format='%s' | jira comment PROJ-100
-  jira comment PROJ-100 "@[Ada Lovelace] can you review [the PR](https://example.com/pr/7)?"
-  jira comment PROJ-100 "Done" --json
-  jira comment PROJ-100 --dry-run < note.md   # print what would be sent; post nothing`,
+  jira comment PROJ-100 "@[assignee] can you review [the PR](https://example.com/pr/7)?"
+  jira comment PROJ-100 --dry-run < note.md                   # preview ADF; post nothing`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		key := normalizeKey(args[0])
 
 		var message string
-		if len(args) >= 2 {
+		switch {
+		case commentFile != "":
+			data, err := os.ReadFile(commentFile)
+			if err != nil {
+				return fmt.Errorf("failed to read %s: %w", commentFile, err)
+			}
+			message = strings.TrimSpace(string(data))
+		case len(args) >= 2 && !commentEditor:
 			message = strings.Join(args[1:], " ")
-		} else {
+		case commentEditor || (len(args) == 1 && isTTY()):
+			initial := ""
+			if len(args) >= 2 {
+				initial = strings.Join(args[1:], " ")
+			}
+			edited, err := openInEditor(key+"-comment", initial,
+				"Commenting on "+key+" (lines starting with '# jira:' are ignored)",
+				"Markdown supported · Mention with @[Name], @[email], @[assignee], @[reporter]",
+				"Leave empty to cancel.",
+			)
+			if err != nil {
+				return err
+			}
+			message = edited
+		default:
 			// Read from stdin
 			data, err := io.ReadAll(os.Stdin)
 			if err != nil {
@@ -65,22 +96,62 @@ Examples:
 		if commentDryRun {
 			// Resolves mentions (read-only) and prints the document Jira
 			// would receive, so formatting can be checked before posting.
-			adf, err := client.MarkdownToADF(message)
+			adf, err := client.MarkdownToADFForIssue(key, message)
 			if err != nil {
 				return err
 			}
-			return printJSON(map[string]interface{}{"key": key, "commented": false, "body": adf})
+			out := map[string]interface{}{"key": key, "commented": false, "body": adf}
+			if len(commentAttach) > 0 {
+				out["attachments"] = commentAttach
+			}
+			return printJSON(out)
 		}
 
-		if err := client.AddComment(key, message); err != nil {
+		// Upload attachments before posting so missing/invalid files fail fast.
+		var uploaded []jira.Attachment
+		if len(commentAttach) > 0 {
+			atts, err := client.AddAttachment(key, commentAttach)
+			if err != nil {
+				return fmt.Errorf("failed to attach files: %w", err)
+			}
+			uploaded = atts
+		}
+
+		if isTTY() && !commentJSON {
+			if bare := jira.BareMentions(message); len(bare) > 0 {
+				fmt.Fprintf(os.Stderr, "note: %s sent as plain text — use @[Name] to notify people in Jira\n", strings.Join(bare, ", "))
+			}
+		}
+
+		created, err := client.AddCommentResult(key, message)
+		if err != nil {
 			return fmt.Errorf("failed to add comment: %w", err)
 		}
 
+		commentURL := client.BrowseURL(key)
+		commentID := ""
+		if created != nil && created.ID != "" {
+			commentID = created.ID
+			commentURL += "?focusedCommentId=" + created.ID
+		}
+
 		if commentJSON {
-			return printJSON(map[string]interface{}{
+			out := map[string]interface{}{
 				"key":       key,
 				"commented": true,
-			})
+				"url":       commentURL,
+			}
+			if commentID != "" {
+				out["commentId"] = commentID
+			}
+			if len(uploaded) > 0 {
+				names := make([]string, len(uploaded))
+				for i, a := range uploaded {
+					names[i] = a.Filename
+				}
+				out["attachments"] = names
+			}
+			return printJSON(out)
 		}
 
 		if !isTTY() {
@@ -88,7 +159,14 @@ Examples:
 			return nil
 		}
 
-		fmt.Println(ui.SuccessStyle.Render(fmt.Sprintf("  OK  Comment added to %s", key)))
+		msg := fmt.Sprintf("  OK  Comment added to %s", key)
+		if len(uploaded) > 0 {
+			msg += fmt.Sprintf(" (+%d attachment(s))", len(uploaded))
+		}
+		fmt.Println(ui.SuccessStyle.Render(msg))
+		if commentID != "" {
+			fmt.Println(ui.Dimmed.Render("  " + commentURL))
+		}
 		return nil
 	},
 }
@@ -96,5 +174,8 @@ Examples:
 func init() {
 	commentCmd.Flags().BoolVar(&commentJSON, "json", false, "Output as JSON")
 	commentCmd.Flags().BoolVar(&commentDryRun, "dry-run", false, "Print the document that would be sent, as JSON, and post nothing")
+	commentCmd.Flags().StringVarP(&commentFile, "file", "f", "", "Read comment markdown from a file")
+	commentCmd.Flags().BoolVarP(&commentEditor, "editor", "e", false, "Compose comment in $EDITOR")
+	commentCmd.Flags().StringSliceVar(&commentAttach, "attach", nil, "Attach file(s) to the issue alongside the comment (repeatable)")
 	rootCmd.AddCommand(commentCmd)
 }

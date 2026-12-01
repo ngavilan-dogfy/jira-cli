@@ -10,6 +10,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/lipgloss/table"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 )
 
@@ -28,6 +29,8 @@ var (
 	listQuery    string
 	listSince    string
 	listProject  string
+	listSprint   string
+	listView     string
 )
 
 var listCmd = &cobra.Command{
@@ -55,6 +58,8 @@ Filtering:
   --parent        Children of an epic/issue (e.g. --parent PROJ-10)
   --query         Free-text search in summary/description/comments
   --since         Updated since: 30m, 4h, 7d, 2w, or YYYY-MM-DD
+  --sprint        Filter by sprint: current, future, sprint ID, or sprint name
+  --view          Run a saved JQL view from your profile (views: in profile YAML)
   --jql           Raw JQL override (ignores all other filters)
 
 Examples:
@@ -73,7 +78,23 @@ Examples:
   jira ls -s "In Refinement" --json | jq -r '.[].key' | xargs -I{} jira move {} "In Progress"
   jira ls --jql 'project=PROJ AND labels=urgent ORDER BY priority'`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		jql := buildListJQL()
+		var jql string
+		if listView != "" {
+			if cfg == nil || len(cfg.Views) == 0 {
+				return fmt.Errorf("no saved views in profile — add a 'views:' map to your profile YAML")
+			}
+			v, ok := cfg.Views[listView]
+			if !ok {
+				var names []string
+				for k := range cfg.Views {
+					names = append(names, k)
+				}
+				return fmt.Errorf("unknown view %q — available: %s", listView, strings.Join(names, ", "))
+			}
+			jql = v
+		} else {
+			jql = buildListJQL()
+		}
 
 		result, err := client.Search(jql, listLimit)
 		if err != nil {
@@ -101,18 +122,41 @@ Examples:
 	},
 }
 
+func effectiveListProject() string {
+	if listProject != "" {
+		return strings.ToUpper(strings.TrimSpace(listProject))
+	}
+	if cfg != nil {
+		return strings.ToUpper(strings.TrimSpace(cfg.Project))
+	}
+	return ""
+}
+
+// jqlReservedKeys are JQL keywords that must be quoted when used as a project key.
+var jqlReservedKeys = map[string]bool{
+	"AND": true, "AS": true, "ASC": true, "BY": true, "DESC": true,
+	"EMPTY": true, "IN": true, "IS": true, "NOT": true, "NULL": true,
+	"ON": true, "OR": true, "ORDER": true, "TO": true, "WAS": true,
+}
+
+func formatJQLProject(project string) string {
+	if jqlReservedKeys[project] || strings.ContainsAny(project, " -\"'") {
+		return fmt.Sprintf("%q", project)
+	}
+	return project
+}
+
 func buildListJQL() string {
 	if listJQL != "" {
 		return listJQL
 	}
 
-	project := cfg.Project
-	if listProject != "" {
-		project = strings.ToUpper(listProject)
-	}
+	project := effectiveListProject()
 
 	var parts []string
-	parts = append(parts, fmt.Sprintf("project = %s", project))
+	if project != "" {
+		parts = append(parts, fmt.Sprintf("project = %s", formatJQLProject(project)))
+	}
 
 	switch {
 	case listAssignee == "me":
@@ -159,7 +203,13 @@ func buildListJQL() string {
 	if since := sinceToJQL(listSince); since != "" {
 		parts = append(parts, since)
 	}
+	if sprint := sprintToJQL(listSprint); sprint != "" {
+		parts = append(parts, sprint)
+	}
 
+	if len(parts) == 0 {
+		return "ORDER BY statusCategory ASC, updated DESC"
+	}
 	return strings.Join(parts, " AND ") + " ORDER BY statusCategory ASC, updated DESC"
 }
 
@@ -179,6 +229,25 @@ func sinceToJQL(since string) string {
 	}
 	// Assume a date literal (YYYY-MM-DD)
 	return fmt.Sprintf("updated >= %q", since)
+}
+
+// sprintToJQL converts "current"/"active"/"open", "future"/"next", a sprint ID,
+// or a sprint name into a JQL sprint clause.
+func sprintToJQL(sprint string) string {
+	s := strings.TrimSpace(sprint)
+	if s == "" {
+		return ""
+	}
+	switch strings.ToLower(s) {
+	case "current", "active", "open":
+		return "sprint in openSprints()"
+	case "future", "next":
+		return "sprint in futureSprints()"
+	}
+	if _, err := strconv.Atoi(s); err == nil {
+		return fmt.Sprintf("sprint = %s", s)
+	}
+	return fmt.Sprintf("sprint = %q", s)
 }
 
 // --- JSON output ---
@@ -261,7 +330,11 @@ func printIssuesTSV(issues []jira.Issue) error {
 // --- Rich table output (TTY) ---
 
 func printIssuesTable(result *jira.SearchResult) error {
-	header := fmt.Sprintf(" %s", cfg.Project)
+	project := effectiveListProject()
+	if project == "" {
+		project = "all projects"
+	}
+	header := fmt.Sprintf(" %s", project)
 	if !listAll {
 		header += " · my issues"
 	} else {
@@ -289,10 +362,7 @@ func printIssuesTable(result *jira.SearchResult) error {
 		if issue.Fields.Parent != nil {
 			parent = issue.Fields.Parent.Key
 		}
-		summary := issue.Fields.Summary
-		if len(summary) > 50 {
-			summary = summary[:47] + "..."
-		}
+		summary := ansi.Truncate(issue.Fields.Summary, 50, "...")
 
 		rows = append(rows, []string{
 			issue.Key,
@@ -375,6 +445,8 @@ func init() {
 	listCmd.Flags().StringVar(&listParent, "parent", "", "List children of an epic/issue key")
 	listCmd.Flags().StringVarP(&listQuery, "query", "q", "", "Free-text search (summary, description, comments)")
 	listCmd.Flags().StringVar(&listSince, "since", "", "Only issues updated since: 30m, 4h, 7d, 2w, or YYYY-MM-DD")
+	listCmd.Flags().StringVar(&listSprint, "sprint", "", "Filter by sprint: current, future, sprint ID, or sprint name")
+	listCmd.Flags().StringVar(&listView, "view", "", "Run a saved JQL view from your profile")
 	listCmd.Flags().StringVarP(&listProject, "project", "p", "", "Query another project (default: configured project)")
 	rootCmd.AddCommand(listCmd)
 }
