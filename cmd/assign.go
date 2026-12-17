@@ -46,6 +46,9 @@ Examples:
 			return fmt.Errorf("provide an account ID or use --me")
 		}
 
+		if previewing(cmd) {
+			return preview(cmd, key, map[string]any{"accountId": accountID})
+		}
 		if err := client.AssignIssue(key, accountID); err != nil {
 			return fmt.Errorf("failed to assign: %w", err)
 		}
@@ -72,6 +75,9 @@ var unassignCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		key := normalizeKey(args[0])
 
+		if previewing(cmd) {
+			return preview(cmd, key, map[string]any{"accountId": nil})
+		}
 		if err := client.AssignIssue(key, ""); err != nil {
 			return fmt.Errorf("failed to unassign: %w", err)
 		}

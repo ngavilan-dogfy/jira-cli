@@ -28,7 +28,7 @@ Examples:
   jira ls --jql 'parent = PROJ-10'           # list children of an epic`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		jql := fmt.Sprintf("project = %s AND issuetype = Epic ORDER BY statusCategory ASC, updated DESC", cfg.Project)
-		result, err := client.Search(jql, 50)
+		result, err := client.SearchFields(jql, 50, "summary", "status")
 		if err != nil {
 			return err
 		}
@@ -50,8 +50,7 @@ Examples:
 			for _, issue := range result.Issues {
 				rows = append(rows, []string{issue.Key, issue.Fields.Status.Name, issue.Fields.Summary})
 			}
-			printTSV(headers, rows)
-			return nil
+			return printTSV(headers, rows)
 		}
 
 		fmt.Println(ui.Title.Render(fmt.Sprintf(" %s epics", cfg.Project)))

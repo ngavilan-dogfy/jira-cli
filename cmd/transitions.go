@@ -32,11 +32,6 @@ Examples:
 	RunE: func(cmd *cobra.Command, args []string) error {
 		key := normalizeKey(args[0])
 
-		issue, err := client.GetIssue(key)
-		if err != nil {
-			return fmt.Errorf("failed to get issue: %w", err)
-		}
-
 		transitions, err := client.GetTransitions(key)
 		if err != nil {
 			return fmt.Errorf("failed to get transitions: %w", err)
@@ -61,10 +56,14 @@ Examples:
 			for _, t := range transitions {
 				rows = append(rows, []string{t.Name, t.To.Name, t.ID})
 			}
-			printTSV(headers, rows)
-			return nil
+			return printTSV(headers, rows)
 		}
 
+		// Only the interactive heading needs the current issue.
+		issue, err := client.GetIssueFields(key, "summary", "status")
+		if err != nil {
+			return fmt.Errorf("failed to get issue: %w", err)
+		}
 		fmt.Printf("  %s  %s\n", ui.Key.Render(key), issue.Fields.Summary)
 		fmt.Printf("  Current: %s\n\n", ui.StatusBadge(issue.Fields.Status.Name))
 

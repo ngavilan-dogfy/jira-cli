@@ -34,16 +34,18 @@ act or answer. Never mutate Jira on a guess.
 - "isn't connected to Jira yet", "not signed in", or `401` → the user must sign
   in interactively (`! jira setup`). **Never ask for an API token in chat and
   never print one.**
-- Other issues → `jira doctor --json`.
+- For slow responses use `jira doctor --perf --json`. Other issues → `jira doctor --json`.
 - Multi-profile without switching defaults: pass `--profile <name>` or
   `JIRA_PROFILE=<name>`.
 
 ## 1. Ground rules
 
-1. **Start with `jira context KEY`** (markdown) or `--json`. One parallel call
-   loads fields, description, comments, links, sub-tasks, attachments, recent
-   history, and `availableTransitions`. Don't chain `show` + `history` +
-   `transitions`.
+1. **Choose the smallest useful read.** Use `jira context KEY --compact`
+   for a summary or `--fields key,status,availableTransitions` before a move.
+   For several tickets, pass their keys together. JSON keeps input order.
+   For the whole thread use `jira context KEY --json`. If `commentsTotal`
+   exceeds the returned count, pass `--comments <total>`. Avoid chaining
+   `show`, `history` and `transitions`.
 2. **Keys are forgiving.** `100` expands to `<PROJECT>-100`, and pasted Jira
    URLs work anywhere a key does. `-p OTHER` on `ls` queries another project.
 3. **Read freely; confirm inferred writes.** Direct instruction ("move PROJ-12
@@ -58,18 +60,27 @@ act or answer. Never mutate Jira on a guess.
    `@[me]` — never bare `@name` (plain text, notifies nobody). When replying to
    a specific comment, ALWAYS use `jira comment KEY --reply <comment-id>` (using
    the `[id:...]` shown in `jira context`) instead of posting an unlinked
-   top-level comment. For comments with mentions or complex formatting, verify
+   top-level comment. If a failed reply reports an existing comment URL,
+   inspect it before retrying. For mentions or complex formatting, verify
    with `--dry-run` first.
 6. **Never invent workflow states or custom fields.** Only transition to names
    listed in `availableTransitions` (stepping through intermediate statuses if
    needed), and look up custom field IDs with `jira fields -q "..." --json`.
 7. **Summarize `--json` output.** Never dump raw JSON back at the user.
 
+8. **Preview writes.** All ticket changes and `branch` accept `--dry-run`.
+   They can read live data. A preview does not grant permission to execute.
+   Inspect JSON failures on stderr. Never repeat a partially successful write
+   without checking the affected item.
+
 ## 2. Quick command map
 
 **Read** (auto-approved):
 ```bash
-jira context PROJ-123 [--json] [--fast]         # full ticket in one call
+jira context PROJ-123 --fast --json             # skip optional enrichment
+jira ctx PROJ-123 OPS-7 --compact               # summaries in input order
+jira ls --fields key,status,assignee --compact
+jira fields --refresh --json                    # refresh five-minute metadata
 jira ls [--sprint current] [--view standup] -a --since 7d --json
 jira inbox --since 1d --json                    # recent changes on my tickets
 jira export --jql 'parent = PROJ-10' --format md --comments

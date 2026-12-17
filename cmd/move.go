@@ -55,6 +55,9 @@ Examples:
 			target := strings.ToLower(strings.TrimSpace(args[1]))
 			for _, t := range transitions {
 				if strings.ToLower(t.Name) == target || strings.ToLower(t.To.Name) == target {
+					if previewing(cmd) {
+						return preview(cmd, key, map[string]any{"transitionId": t.ID, "status": t.To.Name})
+					}
 					if err := client.DoTransition(key, t.ID); err != nil {
 						return fmt.Errorf("failed to transition: %w", err)
 					}
@@ -75,6 +78,9 @@ Examples:
 			// Idempotent: if already in the target status, succeed silently
 			issue, err := client.GetIssue(key)
 			if err == nil && strings.ToLower(issue.Fields.Status.Name) == target {
+				if previewing(cmd) {
+					return preview(cmd, key, map[string]any{"status": issue.Fields.Status.Name, "unchanged": true})
+				}
 				if moveJSON {
 					return printJSON(map[string]string{
 						"key":    key,
@@ -95,6 +101,9 @@ Examples:
 			return fmt.Errorf("no matching transition %q — available: %s", args[1], strings.Join(available, ", "))
 		}
 
+		if previewing(cmd) {
+			return preview(cmd, key, map[string]any{"availableTransitions": transitions})
+		}
 		// Interactive mode
 		issue, err := client.GetIssue(key)
 		if err != nil {

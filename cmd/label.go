@@ -41,6 +41,9 @@ Examples:
 			}
 		}
 
+		if previewing(cmd) {
+			return preview(cmd, key, map[string]any{"add": labels, "labels": merged})
+		}
 		if err := client.EditIssue(key, map[string]interface{}{"labels": merged}); err != nil {
 			return fmt.Errorf("failed to update labels: %w", err)
 		}
@@ -87,6 +90,9 @@ Examples:
 			}
 		}
 
+		if previewing(cmd) {
+			return preview(cmd, key, map[string]any{"remove": toRemove, "labels": remaining})
+		}
 		if err := client.EditIssue(key, map[string]interface{}{"labels": remaining}); err != nil {
 			return fmt.Errorf("failed to update labels: %w", err)
 		}

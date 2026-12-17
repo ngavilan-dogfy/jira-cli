@@ -90,3 +90,14 @@ func TestResolveSkillTargets(t *testing.T) {
 		t.Fatal("expected error for unknown target")
 	}
 }
+
+func TestCodexSkillPreservesSharedSource(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), ".codex", "skills", "jira")
+	if err := installSkillToDir(dest); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dest, "SKILL.md"))
+	if err != nil || !skillDirCurrent(dest) || bytes.Contains(data, []byte("argument-hint:")) || !bytes.Contains(skillMD, []byte("argument-hint:")) {
+		t.Fatalf("unexpected skill variant: %v", err)
+	}
+}

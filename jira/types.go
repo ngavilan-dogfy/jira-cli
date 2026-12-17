@@ -8,10 +8,11 @@ import (
 )
 
 type Issue struct {
-	ID     string `json:"id"`
-	Key    string `json:"key"`
-	Self   string `json:"self"`
-	Fields Fields `json:"fields"`
+	Custom map[string]json.RawMessage `json:"-"`
+	ID     string                     `json:"id"`
+	Key    string                     `json:"key"`
+	Self   string                     `json:"self"`
+	Fields Fields                     `json:"fields"`
 }
 
 type Fields struct {

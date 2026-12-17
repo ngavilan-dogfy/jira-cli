@@ -1,11 +1,11 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/ngavilan-dogfy/jira-cli/jira"
 	"github.com/ngavilan-dogfy/jira-cli/ui"
@@ -44,6 +44,13 @@ Examples:
 	RunE: func(cmd *cobra.Command, args []string) error {
 		key := normalizeKey(args[0])
 
+		sel, err := readSelection(cmd)
+		if err != nil {
+			return err
+		}
+		if sel.active() && (showWeb || showURL) {
+			return fmt.Errorf("--fields and --compact cannot be combined with --web or --url")
+		}
 		if showURL {
 			fmt.Println(client.BrowseURL(key))
 			return nil
@@ -55,18 +62,28 @@ Examples:
 			return nil
 		}
 
-		issue, err := client.GetIssue(key)
+		// Independent reads. Always join before returning, including errors.
+		var wg sync.WaitGroup
+		var comments *jira.CommentsResult
+		var commentsErr error
+		if sel.wants("comments") {
+			wg.Go(func() { comments, commentsErr = client.GetAllComments(key) })
+		}
+		issue, err := sel.issue(key)
+		wg.Wait()
 		if err != nil {
 			return fmt.Errorf("failed to get issue: %w", err)
 		}
-
-		comments, err := client.GetComments(key, 100)
-		if err != nil {
-			return fmt.Errorf("failed to get comments: %w", err)
+		if commentsErr != nil {
+			return fmt.Errorf("failed to get comments: %w", commentsErr)
 		}
 
-		if showJSON {
-			return printIssueDetailJSON(issue, comments)
+		if showJSON || sel.active() {
+			v, err := sel.project(buildIssueDetailJSON(issue, comments), issue)
+			if err != nil {
+				return err
+			}
+			return sel.print(v)
 		}
 
 		renderIssue(issue, comments)
@@ -114,6 +131,7 @@ type relatedIssueJSON struct {
 }
 
 type attachmentJSON struct {
+	ID       string `json:"id,omitempty"`
 	Filename string `json:"filename"`
 	Size     int64  `json:"size"`
 	MimeType string `json:"mimeType"`
@@ -203,6 +221,7 @@ func buildIssueDetailJSON(issue *jira.Issue, comments *jira.CommentsResult) issu
 	out.Subtasks = flattenSubtasks(issue.Fields.Subtasks)
 	for _, a := range issue.Fields.Attachments {
 		out.Attachments = append(out.Attachments, attachmentJSON{
+			ID:       a.ID,
 			Filename: a.Filename,
 			Size:     a.Size,
 			MimeType: a.MimeType,
@@ -220,15 +239,6 @@ func buildIssueDetailJSON(issue *jira.Issue, comments *jira.CommentsResult) issu
 		}
 	}
 	return out
-}
-
-func printIssueDetailJSON(issue *jira.Issue, comments *jira.CommentsResult) error {
-	data, err := json.MarshalIndent(buildIssueDetailJSON(issue, comments), "", "  ")
-	if err != nil {
-		return err
-	}
-	fmt.Println(string(data))
-	return nil
 }
 
 func renderIssue(issue *jira.Issue, comments *jira.CommentsResult) {
@@ -350,5 +360,6 @@ func init() {
 	showCmd.Flags().BoolVar(&showJSON, "json", false, "Output as JSON")
 	showCmd.Flags().BoolVar(&showWeb, "web", false, "Open in browser")
 	showCmd.Flags().BoolVar(&showURL, "url", false, "Print browse URL only")
+	addSelection(showCmd)
 	rootCmd.AddCommand(showCmd)
 }

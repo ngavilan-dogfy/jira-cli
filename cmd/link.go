@@ -37,6 +37,9 @@ Examples:
 		key1 := normalizeKey(args[0])
 		key2 := normalizeKey(args[1])
 
+		if previewing(cmd) {
+			return preview(cmd, key1, map[string]any{"other": key2, "type": linkType})
+		}
 		if err := client.LinkIssues(key1, key2, linkType); err != nil {
 			return fmt.Errorf("failed to link issues: %w", err)
 		}
@@ -92,8 +95,7 @@ Examples:
 		for _, t := range types {
 			rows = append(rows, []string{t.Name, t.Inward, t.Outward})
 		}
-		printTSV(headers, rows)
-		return nil
+		return printTSV(headers, rows)
 	},
 }
 

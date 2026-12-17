@@ -50,8 +50,7 @@ Examples:
 			for _, p := range projects {
 				rows = append(rows, []string{p.Key, p.Name})
 			}
-			printTSV(headers, rows)
-			return nil
+			return printTSV(headers, rows)
 		}
 
 		if len(projects) == 0 {

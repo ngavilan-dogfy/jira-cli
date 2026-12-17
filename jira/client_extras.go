@@ -1,6 +1,7 @@
 package jira
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,6 +49,9 @@ func (c *Client) RemoveWatcher(key, accountID string) error {
 // AddAttachment streams files to an issue as multipart/form-data without
 // buffering them in RAM. Returns the attachment metadata.
 func (c *Client) AddAttachment(key string, paths []string) ([]Attachment, error) {
+	if c.readOnly {
+		return nil, fmt.Errorf("dry-run blocked attachment upload")
+	}
 	if c.auth.method == "oauth" {
 		if err := c.ensureValidToken(); err != nil {
 			return nil, err
@@ -354,7 +358,7 @@ func (c *Client) GetDevStatus(issueID string) (*DevStatus, error) {
 }
 
 // DownloadAttachment fetches an attachment's binary content to destPath
-// atomically (temp file + rename) without a short total timeout.
+// atomically without overwriting an existing file or imposing a short total timeout.
 // It goes through the API gateway (works for both OAuth and basic auth);
 // the endpoint redirects to a signed media URL, and Go drops the auth
 // header on the cross-host redirect, which is what the media host expects.
@@ -392,13 +396,7 @@ func (c *Client) DownloadAttachment(attachmentID, destPath string) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			os.Remove(tmpName)
-		}
-	}()
-
+	defer os.Remove(tmpName)
 	if _, err := io.Copy(tmp, resp.Body); err != nil {
 		tmp.Close()
 		return err
@@ -406,11 +404,9 @@ func (c *Client) DownloadAttachment(attachmentID, destPath string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, destPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	// Link publishes the completed file only if destPath is still free.
+	// The temp file lives in the same directory and is always unlinked.
+	return os.Link(tmpName, destPath)
 }
 
 // GetChangelog returns the most recent maxResults field-change events for an
@@ -485,27 +481,45 @@ func (c *Client) PollStatus(key string, targets []string, timeout, interval time
 	if interval <= 0 {
 		interval = 5 * time.Second
 	}
+	parent := c.ctxOrBg()
 	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithDeadline(parent, deadline)
+	defer cancel()
 	matchSet := make(map[string]struct{}, len(targets))
 	for _, t := range targets {
 		matchSet[normalizeStatus(t)] = struct{}{}
 	}
-	ctx := c.ctxOrBg()
-
+	var last string
+	checkDeadline := func() error {
+		if err := parent.Err(); err != nil {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("%w waiting for %s to reach %v (last status: %s)", ErrPollTimeout, key, targets, last)
+		}
+		return nil
+	}
 	for {
-		issue, err := c.GetIssue(key)
+		if err := checkDeadline(); err != nil {
+			return last, err
+		}
+		issue, err := c.getIssue(ctx, key, "status")
+		// Do not accept a matching status observed after the deadline.
+		if expired := checkDeadline(); expired != nil {
+			return last, expired
+		}
 		if err != nil {
-			return "", err
+			return last, err
 		}
-		cur := issue.Fields.Status.Name
-		if _, ok := matchSet[normalizeStatus(cur)]; ok {
-			return cur, nil
-		}
-		if time.Now().After(deadline) {
-			return cur, fmt.Errorf("%w waiting for %s to reach %v (last status: %s)", ErrPollTimeout, key, targets, cur)
+		last = issue.Fields.Status.Name
+		if _, ok := matchSet[normalizeStatus(last)]; ok {
+			return last, nil
 		}
 		if err := sleepContext(ctx, interval); err != nil {
-			return cur, err
+			if expired := checkDeadline(); expired != nil {
+				return last, expired
+			}
+			return last, err
 		}
 	}
 }

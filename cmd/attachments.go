@@ -37,7 +37,7 @@ Examples:
 	RunE: func(cmd *cobra.Command, args []string) error {
 		key := normalizeKey(args[0])
 
-		issue, err := client.GetIssue(key)
+		issue, err := client.GetIssueFields(key, "attachment")
 		if err != nil {
 			return fmt.Errorf("failed to get issue: %w", err)
 		}
@@ -55,10 +55,21 @@ Examples:
 				return err
 			}
 			for _, a := range atts {
+				if !filepath.IsLocal(a.Filename) || filepath.Base(a.Filename) != a.Filename || a.Filename == "." {
+					return fmt.Errorf("invalid attachment filename %q", a.Filename)
+				}
 				dest := filepath.Join(dir, a.Filename)
-				// Avoid clobbering distinct files that share a name.
-				if _, err := os.Stat(dest); err == nil {
-					dest = filepath.Join(dir, a.ID+"_"+a.Filename)
+				// Pick a friendly alternate name. Publication also checks for
+				// collisions atomically, including concurrent downloads.
+				if _, err := os.Lstat(dest); err == nil {
+					alt := a.ID + "_" + a.Filename
+					if !filepath.IsLocal(alt) || filepath.Base(alt) != alt {
+						return fmt.Errorf("invalid attachment ID %q", a.ID)
+					}
+					dest = filepath.Join(dir, alt)
+					if _, err := os.Lstat(dest); err == nil {
+						return fmt.Errorf("refusing to overwrite %s: choose another directory with -o", dest)
+					}
 				}
 				if err := client.DownloadAttachment(a.ID, dest); err != nil {
 					return fmt.Errorf("failed to download %s: %w", a.Filename, err)
@@ -74,7 +85,7 @@ Examples:
 		if attachmentsJSON {
 			out := make([]attachmentJSON, 0, len(atts))
 			for _, a := range atts {
-				out = append(out, attachmentJSON{Filename: a.Filename, Size: a.Size, MimeType: a.MimeType})
+				out = append(out, attachmentJSON{ID: a.ID, Filename: a.Filename, Size: a.Size, MimeType: a.MimeType})
 			}
 			return printJSON(out)
 		}

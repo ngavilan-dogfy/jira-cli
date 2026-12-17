@@ -44,6 +44,8 @@ Output:
   • TTY    → success message + direct link to the comment
   • Piped  → just the issue key (for chaining)
   • --json → {"key":"PROJ-100","commented":true,"commentId":"...","url":"..."}
+  • A reply posted without its thread or quote exits 1 with the comment URL.
+    Inspect that comment before retrying to avoid duplicate posts.
 
 Examples:
   jira comment PROJ-100                                       # compose in $EDITOR
@@ -95,6 +97,9 @@ Examples:
 			return fmt.Errorf("comment message cannot be empty")
 		}
 
+		if err := validateFiles(commentAttach); err != nil {
+			return err
+		}
 		if commentDryRun {
 			// Resolves mentions (read-only) and prints the document Jira
 			// would receive, so formatting can be checked before posting.
@@ -102,7 +107,7 @@ Examples:
 			if err != nil {
 				return err
 			}
-			out := map[string]interface{}{"key": key, "commented": false, "body": adf}
+			out := map[string]interface{}{"key": key, "commented": false, "dryRun": true, "body": adf}
 			if commentReply != "" {
 				out["replyTo"] = commentReply
 			}
@@ -136,9 +141,10 @@ Examples:
 		} else {
 			created, err = client.AddCommentResult(key, message)
 		}
-		if err != nil {
+		if err != nil && created == nil {
 			return fmt.Errorf("failed to add comment: %w", err)
 		}
+		replyErr := err
 
 		commentURL := client.BrowseURL(key)
 		commentID := ""
@@ -147,6 +153,10 @@ Examples:
 			commentURL += "?focusedCommentId=" + created.ID
 		}
 
+		if replyErr != nil {
+			// The POST succeeded, so retrying the command would post twice.
+			replyErr = fmt.Errorf("comment posted at %s without a thread or quote: %w. Do not repost", commentURL, replyErr)
+		}
 		if commentJSON {
 			out := map[string]interface{}{
 				"key":       key,
@@ -167,7 +177,17 @@ Examples:
 				}
 				out["attachments"] = names
 			}
-			return printJSON(out)
+			if replyErr != nil {
+				out["quoted"] = false
+				out["warning"] = replyErr.Error()
+			}
+			if err := printJSON(out); err != nil {
+				return err
+			}
+			return replyErr
+		}
+		if replyErr != nil {
+			return replyErr
 		}
 
 		if !isTTY() {

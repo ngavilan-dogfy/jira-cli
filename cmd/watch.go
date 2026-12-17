@@ -31,6 +31,9 @@ Examples:
 		if err != nil {
 			return err
 		}
+		if previewing(cmd) {
+			return preview(cmd, key, map[string]any{"accountId": watchAccount, "watching": true})
+		}
 		if err := client.AddWatcher(key, watchAccount); err != nil {
 			return fmt.Errorf("failed to add watcher: %w", err)
 		}
@@ -72,6 +75,9 @@ Examples:
 				return fmt.Errorf("failed to identify current user: %w", err)
 			}
 			acc = me.AccountID
+		}
+		if previewing(cmd) {
+			return preview(cmd, key, map[string]any{"accountId": acc, "watching": false})
 		}
 		if err := client.RemoveWatcher(key, acc); err != nil {
 			return fmt.Errorf("failed to remove watcher: %w", err)

@@ -27,7 +27,7 @@ Examples:
   jira priorities --json                         # JSON for scripting
   jira priorities --json | jq -r '.[].name'      # just priority names`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		priorities, err := client.GetPriorities()
+		priorities, err := cachedMetadata(cmd, client.GetPriorities)
 		if err != nil {
 			return fmt.Errorf("failed to list priorities: %w", err)
 		}
@@ -50,8 +50,7 @@ Examples:
 			for _, p := range priorities {
 				rows = append(rows, []string{p.Name, p.ID})
 			}
-			printTSV(headers, rows)
-			return nil
+			return printTSV(headers, rows)
 		}
 
 		fmt.Println(ui.Title.Render(" Priorities"))
@@ -65,5 +64,6 @@ Examples:
 
 func init() {
 	prioritiesCmd.Flags().BoolVar(&prioritiesJSON, "json", false, "Output as JSON")
+	addCacheFlags(prioritiesCmd)
 	rootCmd.AddCommand(prioritiesCmd)
 }

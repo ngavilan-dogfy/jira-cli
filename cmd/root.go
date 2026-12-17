@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -44,13 +45,15 @@ Get started:
 Find things:
   jira ls                       Your issues (-a everyone's, -s status, -t type,
                                 -q text, --label, --since, --parent, --jql)
+  jira ls --fields key,status   Select just the JSON fields you need
+  jira ctx 100 101 --compact     Summaries in input order
   jira show PROJ-100            One issue (--json: every field and comment)
   jira context PROJ-100         Everything about an issue in one call, as
                                 markdown for LLMs (or --json)
   jira export --jql '...'       Many issues at once, as JSONL or markdown
   jira epics · users · statuses · fields · projects · transitions PROJ-100
 
-Change things:
+Change things (use --dry-run to preview ticket changes):
   jira create "Summary"         New issue (-t Bug, --parent PROJ-10, -d text)
   jira edit PROJ-100            Fields (--summary, --description, --priority,
                                 --labels, --field customfield_10016=5)
@@ -65,7 +68,7 @@ when piped, --json on most commands. Keys can be short ("100" means
 PROJ-100 with the project from your profile) or a pasted Jira link.
 
 Keep it working:
-  jira doctor                   Check the site, your session and tools, with fixes
+  jira doctor [--perf]          Check connection, session and tools, with optional timings
   jira update                   Update to the latest release
   jira skill install            Teach Claude Code this CLI (/jira)`,
 	// Bare 'jira': help, or a welcome that offers setup on a fresh install.
@@ -88,6 +91,7 @@ Keep it working:
 		if cfg != nil && cfg.IsAuthenticated() {
 			client = buildClient(cfg)
 			client.SetContext(cmd.Context())
+			client.SetReadOnly(previewing(cmd))
 			return nil
 		}
 		if !needsAuth(cmd) {
@@ -112,6 +116,7 @@ Keep it working:
 		}
 		client = buildClient(cfg)
 		client.SetContext(cmd.Context())
+		client.SetReadOnly(previewing(cmd))
 		return nil
 	},
 }
@@ -202,6 +207,8 @@ func notSetUpError() error {
 // command already explained the problem.
 type quietError struct{ error }
 
+func (e quietError) Unwrap() error { return e.error }
+
 func init() {
 	rootCmd.PersistentFlags().StringVar(&profileFlag, "profile", "", "Profile to use for this command (overrides active profile and $JIRA_PROFILE)")
 }
@@ -215,7 +222,11 @@ func Execute() {
 	if err != nil {
 		var quiet quietError
 		if !errors.As(err, &quiet) {
-			fmt.Fprintln(os.Stderr, "Error:", err)
+			if wantsJSON() {
+				_ = json.NewEncoder(os.Stderr).Encode(commandError(err))
+			} else {
+				fmt.Fprintln(os.Stderr, "Error:", err)
+			}
 		}
 	}
 	notifier.Print(os.Stderr)
@@ -227,6 +238,21 @@ func Execute() {
 		}
 		os.Exit(1)
 	}
+}
+
+func commandError(err error) map[string]any {
+	info := map[string]any{"message": err.Error(), "code": "command_failed"}
+	var api *jira.APIError
+	switch {
+	case errors.As(err, &api):
+		info["code"] = "jira_api"
+		info["httpStatus"] = api.Status
+	case errors.Is(err, context.Canceled):
+		info["code"] = "canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, errTimeout):
+		info["code"] = "timeout"
+	}
+	return map[string]any{"error": info}
 }
 
 // startNotifier checks for a newer release in the background (cached, at
@@ -248,7 +274,10 @@ func startNotifier() *selfupdate.Notifier {
 // wantsJSON reports whether --json appeared anywhere on the command line.
 func wantsJSON() bool {
 	for _, a := range os.Args[1:] {
-		if a == "--json" {
+		if a == "--" {
+			break
+		}
+		if a == "--json" || a == "--json=true" || a == "--compact" || a == "--compact=true" || a == "--fields" || strings.HasPrefix(a, "--fields=") {
 			return true
 		}
 	}

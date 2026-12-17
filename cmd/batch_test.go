@@ -25,7 +25,10 @@ func TestParseBatchKeysSkipsHeaderAndComments(t *testing.T) {
 		"https://acme.atlassian.net/browse/PROJ-99",
 	}, "\n")
 
-	got := parseBatchKeys(strings.NewReader(input))
+	got, err := parseBatchKeys(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := []string{"PROJ-10", "PROJ-42", "PROJ-99"}
 	if len(got) != len(want) {
 		t.Fatalf("parseBatchKeys() = %v, want %v", got, want)
@@ -34,6 +37,17 @@ func TestParseBatchKeysSkipsHeaderAndComments(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("got[%d] = %q, want %q", i, got[i], want[i])
 		}
+	}
+}
+
+func TestBatchInputIsAllOrNothing(t *testing.T) {
+	input := "PROJ-1\nPROJ-2\t" + strings.Repeat("x", 70000) + "\nPROJ-3\n"
+	if keys, err := parseBatchKeys(strings.NewReader(input)); err != nil || len(keys) != 3 {
+		t.Fatalf("long TSV row: keys=%v err=%v", keys, err)
+	}
+	input = "PROJ-1\n" + strings.Repeat("x", 2<<20)
+	if keys, err := parseBatchKeys(strings.NewReader(input)); err == nil || len(keys) != 0 {
+		t.Fatalf("unsafe partial batch: keys=%v err=%v", keys, err)
 	}
 }
 

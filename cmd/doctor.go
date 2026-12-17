@@ -46,7 +46,19 @@ func printCheck(c check) {
 	}
 }
 
-var doctorJSON bool
+var doctorJSON, doctorPerf bool
+
+type timing struct {
+	Name       string  `json:"name"`
+	DurationMS float64 `json:"durationMs"`
+	Slow       bool    `json:"slow"`
+}
+
+type perfReport struct {
+	Timings    []timing `json:"timings"`
+	Requests   int      `json:"apiAttempts"`
+	RateLimits int      `json:"rateLimits"`
+}
 
 var doctorCmd = &cobra.Command{
 	Use:   "doctor",
@@ -62,6 +74,7 @@ Output:
 
 Examples:
   jira doctor
+  jira doctor --perf --json   # existing Jira checks with timings and rate limits
   jira doctor --json | jq '.checks[] | select(.status != "ok")'`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -107,8 +120,28 @@ func runDoctor(p *config.Profile, jsonOut bool) error {
 	if hasUpd {
 		emit(upd)
 	}
-	for _, c := range jiraChecks(p, spin) {
+	var report *perfReport
+	if doctorPerf {
+		report = &perfReport{}
+	}
+	for _, c := range jiraChecksTimed(p, spin, report) {
 		emit(c)
+	}
+	if report != nil {
+		for _, t := range report.Timings {
+			status, fix := "ok", ""
+			if t.Slow {
+				status = "warn"
+				fix = "Over 1.5 s. Compare with another run and check network latency or Jira load."
+			}
+			emit(check{Section: "Performance", Name: "perf_" + t.Name, Status: status, Detail: fmt.Sprintf("%s · %.1f ms", t.Name, t.DurationMS), Fix: fix})
+		}
+		status, fix := "ok", ""
+		if report.RateLimits > 0 {
+			status = "warn"
+			fix = "Jira asked the client to slow down. Reduce concurrent jobs."
+		}
+		emit(check{Section: "Performance", Name: "api_attempts", Status: status, Detail: fmt.Sprintf("%d API attempts · %d rate limits", report.Requests, report.RateLimits), Fix: fix})
 	}
 	for _, c := range extraChecks() {
 		emit(c)
@@ -129,7 +162,11 @@ func runDoctor(p *config.Profile, jsonOut bool) error {
 		}
 	}
 	if jsonOut {
-		if err := printJSON(map[string]any{"ok": failed == 0, "checks": all}); err != nil {
+		result := map[string]any{"ok": failed == 0, "checks": all}
+		if report != nil {
+			result["performance"] = report
+		}
+		if err := printJSON(result); err != nil {
 			return err
 		}
 	} else {
@@ -233,7 +270,17 @@ func updateCheckLine() (check, bool) {
 
 // ─── jira ────────────────────────────────────────────────────────
 
-func jiraChecks(p *config.Profile, spin func(string, func())) []check {
+func jiraChecksTimed(p *config.Profile, spin func(string, func()), report *perfReport) []check {
+	measure := func(name, label string, fn func()) {
+		spin(label, func() {
+			start := time.Now()
+			fn()
+			if report != nil {
+				d := time.Since(start)
+				report.Timings = append(report.Timings, timing{Name: name, DurationMS: float64(d.Microseconds()) / 1000, Slow: d > 1500*time.Millisecond})
+			}
+		})
+	}
 	const sec = "Jira"
 	if p == nil {
 		return []check{{Section: sec, Name: "profile", Status: "fail",
@@ -263,7 +310,7 @@ func jiraChecks(p *config.Profile, spin func(string, func())) []check {
 	if err != nil {
 		return append(out, check{Section: sec, Name: "site", Status: "fail", Detail: err.Error(), Fix: "Run: jira setup"})
 	}
-	spin("Reaching "+ref.domain+".atlassian.net", func() { err = probeSite(ref) })
+	measure("site", "Reaching "+ref.domain+".atlassian.net", func() { err = probeSite(ref) })
 	if err != nil {
 		return append(out, check{Section: sec, Name: "site", Status: "fail", Detail: err.Error(),
 			Fix: "Check your connection or VPN. If the site moved, run: jira setup"})
@@ -271,8 +318,14 @@ func jiraChecks(p *config.Profile, spin func(string, func())) []check {
 	out = append(out, check{Section: sec, Name: "site", Status: "ok", Detail: ref.domain + ".atlassian.net is reachable"})
 
 	c := buildClient(p)
+	if client != nil && cfg == p {
+		c = client
+	}
+	if report != nil {
+		defer func() { report.Requests, report.RateLimits = c.RequestCounts() }()
+	}
 	var me *jira.Myself
-	spin("Checking your sign-in", func() { me, err = c.GetMyself() })
+	measure("signin", "Checking your sign-in", func() { me, err = c.GetMyself() })
 	if err != nil {
 		msg, fix := explainAuthError(err, p.Email)
 		if fix == "" || p.AuthMethod == "oauth" {
@@ -289,7 +342,7 @@ func jiraChecks(p *config.Profile, spin func(string, func())) []check {
 			Fix:    "Run: jira setup → Change the default project"})
 	}
 	var projects []jira.Project
-	spin("Checking project "+p.Project, func() { projects, err = c.GetProjects() })
+	measure("projects", "Checking project "+p.Project, func() { projects, err = c.GetProjects() })
 	if err != nil {
 		return append(out, check{Section: sec, Name: "project", Status: "warn",
 			Detail: "Couldn't list projects: " + err.Error()})
@@ -313,7 +366,7 @@ func jiraChecks(p *config.Profile, spin func(string, func())) []check {
 			Detail: "Default project " + p.Project + " doesn't exist or you can't see it",
 			Fix:    "You can see: " + strings.Join(keys, ", ") + ". Pick one with: jira setup"})
 	}
-	spin("Trying a search", func() { _, err = c.Search("project = \""+p.Project+"\" ORDER BY updated DESC", 1) })
+	measure("search", "Trying a search", func() { _, err = c.SearchFields("project = \""+p.Project+"\" ORDER BY updated DESC", 1, "status") })
 	if err != nil {
 		return append(out, check{Section: sec, Name: "project", Status: "fail",
 			Detail: "Project " + p.Project + " (" + name + "): search failed: " + err.Error(),
@@ -413,5 +466,6 @@ func reposCheck(profile string) check {
 
 func init() {
 	doctorCmd.Flags().BoolVar(&doctorJSON, "json", false, "Output as JSON")
+	doctorCmd.Flags().BoolVar(&doctorPerf, "perf", false, "Time Jira checks and report throttling without extra requests")
 	rootCmd.AddCommand(doctorCmd)
 }

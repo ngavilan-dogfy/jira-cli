@@ -107,6 +107,18 @@ nothing is written until the end. The network-facing pieces are variables
 (`siteProbeURL`, `apiBaseFor`, `openURL`), so tests and the `e2e` build point
 them at a fake site.
 
+### Focused reads and rate limits
+
+`cmd/selection.go` maps stable output names to REST fields. Projected reads
+avoid unused calls. Context handles up to three tickets at once and export
+fetches four comment threads at a time, preserving order. The JSON client
+shares eight slots per process client, halves capacity on 429 and recovers
+after successful responses. Long server cooldowns fail without an early retry.
+The read-only flag blocks mutations below the preview handlers. Metadata
+caching is limited to the three listing commands in `cmd/metadata.go`.
+The embedded skill retains the Claude-specific argument hint. The Codex
+installer omits it to match the Codex frontmatter schema.
+
 ## Invariants
 
 - Every frame the UI renders is exactly the terminal's width and height;

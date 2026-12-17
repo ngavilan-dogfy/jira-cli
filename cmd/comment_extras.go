@@ -48,7 +48,10 @@ Examples:
 			if err != nil {
 				return fmt.Errorf("failed to identify current user: %w", err)
 			}
-			comments, err := client.GetComments(key, 100)
+			if me.AccountID == "" {
+				return fmt.Errorf("current user has no account ID")
+			}
+			comments, err := client.GetAllComments(key)
 			if err != nil {
 				return fmt.Errorf("failed to fetch comments: %w", err)
 			}
@@ -99,6 +102,13 @@ Examples:
 			return fmt.Errorf("comment message cannot be empty")
 		}
 
+		if previewing(cmd) {
+			adf, err := client.MarkdownToADFForIssue(key, message)
+			if err != nil {
+				return err
+			}
+			return preview(cmd, key, map[string]any{"commentId": commentID, "body": adf})
+		}
 		if err := client.EditComment(key, commentID, message); err != nil {
 			return fmt.Errorf("failed to edit comment: %w", err)
 		}
@@ -126,6 +136,9 @@ Examples:
 	RunE: func(cmd *cobra.Command, args []string) error {
 		key := normalizeKey(args[0])
 		commentID := args[1]
+		if previewing(cmd) {
+			return preview(cmd, key, map[string]any{"commentId": commentID})
+		}
 		if err := client.DeleteComment(key, commentID); err != nil {
 			return fmt.Errorf("failed to delete comment: %w", err)
 		}

@@ -53,8 +53,7 @@ Examples:
 				}
 				rows = append(rows, []string{t.Name, t.ID, sub})
 			}
-			printTSV(headers, rows)
-			return nil
+			return printTSV(headers, rows)
 		}
 
 		if len(types) == 0 {

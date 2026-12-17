@@ -180,8 +180,8 @@ func TestRetryDelay(t *testing.T) {
 	if d := retryDelay("3", 0); d != 3*time.Second {
 		t.Errorf("Retry-After 3 → want 3s, got %v", d)
 	}
-	if d := retryDelay("9999", 0); d != 10*time.Second {
-		t.Errorf("Retry-After capped at 10s, got %v", d)
+	if d := retryDelay("9999", 0); d != 9999*time.Second {
+		t.Errorf("Retry-After must not be shortened, got %v", d)
 	}
 	if d := retryDelay("", 0); d != 500*time.Millisecond {
 		t.Errorf("attempt 0 → want 500ms, got %v", d)
@@ -440,6 +440,9 @@ func TestAddAndDownloadAttachment(t *testing.T) {
 	if err := c.DownloadAttachment("att-1", dst); err != nil {
 		t.Fatal(err)
 	}
+	if err := c.DownloadAttachment("att-1", dst); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("second download must not replace the first: %v", err)
+	}
 	data, err := os.ReadFile(dst)
 	if err != nil || string(data) != "hello world" {
 		t.Fatalf("downloaded = %q, %v", string(data), err)
@@ -556,4 +559,86 @@ func TestReplyToCommentNativeAndFallbacks(t *testing.T) {
 			t.Fatalf("got=%+v threaded=%v edited=%v err=%v", got, threaded, edited, err)
 		}
 	})
+}
+
+func TestCommentPagesAreCompleteOrFail(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		second string
+		valid  bool
+	}{
+		{"complete", `{"total":3,"comments":[{"id":"3"}]}`, true},
+		{"page missing", `{"total":3,"comments":[]}`, false},
+		{"duplicate", `{"total":3,"comments":[{"id":"2"}]}`, false},
+		{"thread changed", `{"total":4,"comments":[{"id":"3"}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("orderBy") != "created" {
+					t.Error("not sorted by creation time")
+				}
+				switch r.URL.Query().Get("startAt") {
+				case "0":
+					fmt.Fprint(w, `{"total":3,"comments":[{"id":"1"},{"id":"2"}]}`)
+				case "2":
+					fmt.Fprint(w, tc.second)
+				default:
+					w.WriteHeader(400)
+				}
+			}))
+			defer srv.Close()
+			c := NewBasicClient(srv.URL, "u@x", "tok")
+			page, err := c.GetComments("PROJ-1", 2)
+			if err != nil || page.Total != 3 || len(page.Comments) != 2 {
+				t.Fatalf("limit: %+v %v", page, err)
+			}
+			all, err := c.GetAllComments("PROJ-1")
+			if !tc.valid {
+				if err == nil || all != nil {
+					t.Fatalf("expected no usable partial result: %+v %v", all, err)
+				}
+				return
+			}
+			if err != nil || len(all.Comments) != 3 || all.Comments[2].ID != "3" {
+				t.Fatalf("all comments: %+v %v", all, err)
+			}
+		})
+	}
+}
+
+func TestReplyKeepsIDWhenQuoteFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "POST":
+			fmt.Fprint(w, `{"id":"202"}`)
+		case "GET":
+			fmt.Fprint(w, `{"id":"100","author":{"displayName":"Ana"}}`)
+		case "PUT":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+	c := NewBasicClient(srv.URL, "u@x", "tok")
+	created, threaded, err := c.ReplyToComment("PROJ-1", "100", "Reviewed")
+	if created == nil || created.ID != "202" || threaded || err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected a partial reply, got %+v %v %v", created, threaded, err)
+	}
+}
+
+func TestPollDeadlineDuringRequest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(time.Second):
+			fmt.Fprint(w, `{"fields":{"status":{"name":"Done"}}}`)
+		}
+	}))
+	defer srv.Close()
+	c := NewBasicClient(srv.URL, "u@x", "tok")
+	status, err := c.PollStatus("PROJ-1", []string{"Done"}, 50*time.Millisecond, time.Second)
+	if status != "" || !errors.Is(err, ErrPollTimeout) {
+		t.Fatalf("accepted late response: %q %v", status, err)
+	}
 }

@@ -35,7 +35,7 @@ Examples:
   jira fields -q "story"             # filter by name (case-insensitive)
   jira fields -q points --json`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		fields, err := client.GetFields()
+		fields, err := cachedMetadata(cmd, client.GetFields)
 		if err != nil {
 			return fmt.Errorf("failed to get fields: %w", err)
 		}
@@ -90,5 +90,6 @@ func init() {
 	fieldsCmd.Flags().BoolVar(&fieldsJSON, "json", false, "Output as JSON")
 	fieldsCmd.Flags().BoolVar(&fieldsCustom, "custom", false, "Only custom fields")
 	fieldsCmd.Flags().StringVarP(&fieldsQuery, "query", "q", "", "Filter by name or ID substring")
+	addCacheFlags(fieldsCmd)
 	rootCmd.AddCommand(fieldsCmd)
 }

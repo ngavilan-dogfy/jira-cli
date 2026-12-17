@@ -29,7 +29,7 @@ Examples:
   jira statuses --json | jq -r '.[].name'    # just status names`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		jql := fmt.Sprintf("project = %s", cfg.Project)
-		result, err := client.Search(jql, 100)
+		result, err := client.SearchFields(jql, 100, "status")
 		if err != nil {
 			return err
 		}
@@ -62,8 +62,7 @@ Examples:
 			for _, name := range order {
 				rows = append(rows, []string{name, fmt.Sprintf("%d", counts[name])})
 			}
-			printTSV(headers, rows)
-			return nil
+			return printTSV(headers, rows)
 		}
 
 		fmt.Println(ui.Title.Render(fmt.Sprintf(" %s statuses", cfg.Project)))

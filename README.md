@@ -91,12 +91,53 @@ cat spec.md | jira edit PROJ-100 -d -                           # replace descri
 
 ## For agents
 
-- **`jira context KEY`** is built for agents: fields, description, every comment in order, links, sub-tasks, attachments, recent history, available transitions, epic children, watchers and development info — fetched in parallel in one call, as markdown ready for a prompt, or `--json`. `--fast` skips the enrichment calls.
+- **`jira context KEY`** is built for agents: fields, description, up to 100 comments by default (raise `--comments` for longer threads), links, sub-tasks, attachments, recent history, available transitions, epic children, watchers and development info — fetched in parallel in one call, as markdown ready for a prompt, or `--json`. `--fast` skips the enrichment calls.
 - **Keys are forgiving.** `100` means `PROJ-100` in your default project, and a pasted Jira link works wherever a key does: `jira context "https://acme.atlassian.net/browse/OPS-7"`.
 - **`jira export --jql '…' --format md`** turns a whole epic or backlog into one document; `--comments` includes the discussion.
 - **Writing is markdown.** Descriptions and comments are written in markdown and converted to Jira's document format, and read back with links preserved. `@[Full Name]`, `@[email]`, `@[assignee]` and `@[reporter]` notify people, and a bare URL becomes a link.
 - **`jira batch <action>`** applies a move, an assignment, atomic label updates or a comment concurrently to every key on stdin (skipping TSV headers automatically, with `--dry-run` and `-j/--concurrency`): `jira ls -s "In Review" --plain | jira batch move Done`.
 - **`jira wait KEY --status Done`** blocks until a status is reached (exit `0` matched, `2` timeout, `1` errors).
+
+### Faster reads and previews
+
+```bash
+jira context PROJ-1 PROJ-2 --compact
+jira ctx 100 101 --fields key,status,availableTransitions
+jira ls --fields key,summary,assignee,customfield_10016 --compact
+jira show PROJ-1 --fields key,description
+jira export --fields key,status,comments -n 25
+jira edit PROJ-1 --priority High --dry-run
+jira doctor --perf --json
+```
+
+With a single key, `context --json` returns an object. Multiple keys return
+an array in input order or Markdown sections in the same order. A failed
+required read stops the command before any partial array is printed.
+
+Use `--compact` on `ls`, `inbox`, `show`, `context` and JSONL `export` for
+a short JSON summary (key, summary, status, type, priority and assignee).
+Use `--fields` to choose output names from the command's help. Both flags
+imply JSON. Together they emit only your fields without indentation.
+Absent values are null. Raw custom fields accept IDs such as `customfield_10016`.
+The CLI requests only relevant fields and skips unused enrichment calls.
+
+`users`, `fields` and `priorities` cache successful reads for five minutes
+in the OS user cache under `jira-cli/metadata-v1`. Profile, site, project and
+credential changes use separate cache keys. Cached user records contain names
+and account IDs. Use `--refresh` to update the cache or `--no-cache` to bypass it.
+Tickets, comments, transitions and write-time lookups stay live.
+
+Each ticket mutation and `branch` supports `--dry-run`. Previews can perform
+reads, resolve mentions or open an editor. The preview does not check all
+server-side permissions. `batch --dry-run` does no API calls.
+In JSON mode command failures include a structured error on stderr, with
+`error.code`, `error.message` and `error.httpStatus` when available. Check the
+exit code even when a command has produced output. If a partial reply includes
+a comment URL, inspect the existing comment before posting again.
+
+`doctor --perf` times the normal site, sign-in, project and search checks.
+It flags checks over 1.5 seconds and shows API attempts and 429 responses.
+The unauthenticated site probe is timed separately from API attempts.
 
 ### Agent skill (`/jira`)
 
@@ -111,7 +152,7 @@ Installs the `/jira` skill (`SKILL.md` + `references/` for progressive disclosur
 
 - **stdout carries data only.** In a terminal, colored tables; when piped, tab-separated values with a header row; with `--json` (most commands), JSON and nothing else.
 - **Exit codes**: `0` success, `1` failure (the message on stderr), `2` when `jira wait` times out.
-- **Retries** are built in: 429 is retried on any request and 5xx on reads, honoring `Retry-After`. Don't add your own on top.
+- **Retries** are built in: JSON requests share a concurrency limit of eight per client. A 429 pauses workers and halves the limit, which recovers gradually after successes. A requested cooldown over 30 seconds returns an error instead of retrying early. Server errors are retried only on reads. Don't add your own on top.
 - **Search** uses Jira's paginated JQL endpoint, which returns no total; `--limit` caps how many issues are fetched.
 
 JSON field names are treated as a public interface: renaming or removing one is a breaking change and ships as a new major version.

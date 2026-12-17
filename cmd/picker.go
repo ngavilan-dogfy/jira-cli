@@ -23,18 +23,13 @@ func pickIssueKey(extraJQL string) (string, error) {
 		return "", fmt.Errorf("not signed in — run 'jira setup'")
 	}
 
-	myself, err := client.GetMyself()
-	if err != nil {
-		return "", fmt.Errorf("failed to identify current user: %w", err)
-	}
-
-	jql := fmt.Sprintf("assignee = \"%s\" AND statusCategory != Done", myself.AccountID)
+	jql := "assignee = currentUser() AND statusCategory != Done"
 	if extraJQL != "" {
 		jql = extraJQL
 	}
 	jql += " ORDER BY updated DESC"
 
-	result, err := client.Search(jql, 100)
+	result, err := client.SearchFields(jql, 100, "summary", "status")
 	if err != nil {
 		return "", fmt.Errorf("search failed: %w", err)
 	}
@@ -81,7 +76,7 @@ func findSummary(key string) string {
 	if client == nil {
 		return ""
 	}
-	issue, err := client.GetIssue(key)
+	issue, err := client.GetIssueFields(key, "summary")
 	if err != nil {
 		return ""
 	}

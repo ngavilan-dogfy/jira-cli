@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,8 @@ import (
 )
 
 type Client struct {
+	gate       requestGate
+	readOnly   bool
 	apiURL     string
 	browseURL  string
 	httpClient *http.Client
@@ -104,6 +107,13 @@ func (c *Client) do(method, path string, body interface{}) ([]byte, error) {
 }
 
 func (c *Client) doRequest(method, path string, body interface{}, idempotent bool) ([]byte, error) {
+	return c.doRequestContext(c.ctxOrBg(), method, path, body, idempotent)
+}
+
+func (c *Client) doRequestContext(ctx context.Context, method, path string, body interface{}, idempotent bool) ([]byte, error) {
+	if c.readOnly && method != "GET" && !(method == "POST" && path == "/rest/api/3/search/jql") {
+		return nil, fmt.Errorf("dry-run blocked Jira write (%s)", method)
+	}
 	if c.auth.method == "oauth" {
 		if err := c.ensureValidToken(); err != nil {
 			return nil, err
@@ -122,7 +132,6 @@ func (c *Client) doRequest(method, path string, body interface{}, idempotent boo
 	const maxAttempts = 3
 	var lastErr error
 	retried401 := false
-	ctx := c.ctxOrBg()
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		var bodyReader io.Reader
@@ -145,13 +154,18 @@ func (c *Client) doRequest(method, path string, body interface{}, idempotent boo
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json")
 
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
+		if err := c.gate.enter(ctx); err != nil {
 			return nil, err
 		}
-
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			c.gate.leave(0, 0)
+			return nil, err
+		}
 		respBody, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		delay := retryDelay(resp.Header.Get("Retry-After"), attempt)
+		c.gate.leave(resp.StatusCode, delay)
 		if err != nil {
 			return nil, err
 		}
@@ -164,7 +178,7 @@ func (c *Client) doRequest(method, path string, body interface{}, idempotent boo
 					continue
 				}
 			}
-			return nil, fmt.Errorf("unauthorized — run 'jira setup' to sign in again")
+			return nil, &APIError{Status: 401, Message: "unauthorized — run 'jira setup' to sign in again"}
 		}
 
 		// Retry on rate limiting (any method — the request was not processed)
@@ -172,8 +186,14 @@ func (c *Client) doRequest(method, path string, body interface{}, idempotent boo
 		if resp.StatusCode == 429 || (resp.StatusCode >= 500 && (method == "GET" || idempotent)) {
 			lastErr = parseAPIError(resp.StatusCode, respBody)
 			if attempt < maxAttempts-1 {
-				if err := sleepContext(ctx, retryDelay(resp.Header.Get("Retry-After"), attempt)); err != nil {
-					return nil, err
+				// A 429 already paused every worker through the shared gate.
+				if resp.StatusCode != 429 {
+					if delay > 30*time.Second {
+						return nil, lastErr
+					}
+					if err := sleepContext(ctx, delay); err != nil {
+						return nil, err
+					}
 				}
 				continue
 			}
@@ -223,7 +243,7 @@ func parseAPIError(status int, body []byte) error {
 			parts = append(parts, fmt.Sprintf("%s: %s", field, msg))
 		}
 		if len(parts) > 0 {
-			return fmt.Errorf("jira API error %d: %s", status, strings.Join(parts, "; "))
+			return &APIError{Status: status, Message: strings.Join(parts, "; ")}
 		}
 	}
 	raw := strings.TrimSpace(string(body))
@@ -233,17 +253,17 @@ func parseAPIError(status int, body []byte) error {
 	if raw == "" {
 		raw = http.StatusText(status)
 	}
-	return fmt.Errorf("jira API error %d: %s", status, raw)
+	return &APIError{Status: status, Message: raw}
 }
 
 // retryDelay honors the Retry-After header (seconds) when present, otherwise
 // exponential backoff: 500ms, 1s, 2s...
 func retryDelay(retryAfter string, attempt int) time.Duration {
 	if secs, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && secs > 0 {
-		if secs > 10 {
-			secs = 10
-		}
-		return time.Duration(secs) * time.Second
+		return time.Duration(min(secs, 86400)) * time.Second
+	}
+	if date, err := http.ParseTime(strings.TrimSpace(retryAfter)); err == nil && date.After(time.Now()) {
+		return time.Until(date)
 	}
 	return time.Duration(500*(1<<attempt)) * time.Millisecond
 }
@@ -323,6 +343,15 @@ var searchFields = []string{"summary", "status", "priority", "issuetype", "assig
 // Search runs a JQL query and returns up to maxResults issues, transparently
 // paginating (the API caps each page at 100) until done or exhausted.
 func (c *Client) Search(jql string, maxResults int) (*SearchResult, error) {
+	return c.SearchFields(jql, maxResults, searchFields...)
+}
+
+// SearchFields selects the same fields on every page. List views do not
+// need full descriptions, attachment metadata or issue links.
+func (c *Client) SearchFields(jql string, maxResults int, fields ...string) (*SearchResult, error) {
+	if len(fields) == 0 {
+		fields = searchFields
+	}
 	out := &SearchResult{IsLast: true}
 	pageToken := ""
 
@@ -331,7 +360,7 @@ func (c *Client) Search(jql string, maxResults int) (*SearchResult, error) {
 		if pageSize > 100 {
 			pageSize = 100
 		}
-		page, err := c.searchPage(jql, pageSize, pageToken)
+		page, err := c.searchPage(jql, pageSize, pageToken, fields)
 		if err != nil {
 			return nil, err
 		}
@@ -346,11 +375,11 @@ func (c *Client) Search(jql string, maxResults int) (*SearchResult, error) {
 	return out, nil
 }
 
-func (c *Client) searchPage(jql string, maxResults int, pageToken string) (*SearchResult, error) {
+func (c *Client) searchPage(jql string, maxResults int, pageToken string, fields []string) (*SearchResult, error) {
 	body := map[string]interface{}{
 		"jql":        jql,
 		"maxResults": maxResults,
-		"fields":     searchFields,
+		"fields":     fields,
 	}
 	if pageToken != "" {
 		body["nextPageToken"] = pageToken
@@ -362,33 +391,140 @@ func (c *Client) searchPage(jql string, maxResults int, pageToken string) (*Sear
 	}
 
 	var result SearchResult
-	return &result, json.Unmarshal(data, &result)
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, err
+	}
+	if hasCustom(fields) {
+		var extra struct {
+			Issues []rawIssue `json:"issues"`
+		}
+		if err := json.Unmarshal(data, &extra); err != nil {
+			return nil, err
+		}
+		for i, row := range extra.Issues {
+			result.Issues[i].Custom = row.custom(fields)
+		}
+	}
+	return &result, nil
 }
 
 func (c *Client) GetIssue(key string) (*Issue, error) {
-	data, err := c.do("GET", "/rest/api/3/issue/"+url.PathEscape(key), nil)
+	return c.getIssue(c.ctxOrBg(), key)
+}
+
+// GetIssueFields restricts an issue read to the fields the caller uses.
+func (c *Client) GetIssueFields(key string, fields ...string) (*Issue, error) {
+	return c.getIssue(c.ctxOrBg(), key, fields...)
+}
+
+// GetIssueDetail excludes unused custom fields and the embedded first page
+// of comments. The comment endpoint handles limits, ordering and pagination.
+func (c *Client) GetIssueDetail(key string) (*Issue, error) {
+	return c.GetIssueFields(key, searchFields...)
+}
+
+func (c *Client) getIssue(ctx context.Context, key string, fields ...string) (*Issue, error) {
+	path := "/rest/api/3/issue/" + url.PathEscape(key)
+	if len(fields) != 0 {
+		path += "?fields=" + url.QueryEscape(strings.Join(fields, ","))
+	}
+	data, err := c.doRequestContext(ctx, "GET", path, nil, false)
 	if err != nil {
 		return nil, err
 	}
 
 	var issue Issue
-	return &issue, json.Unmarshal(data, &issue)
-}
-
-// GetComments returns up to max comments in chronological order (oldest
-// first), so a full read of the thread makes sense top-to-bottom. max is
-// clamped to the API page limit of 100; <=0 means 100.
-func (c *Client) GetComments(key string, max int) (*CommentsResult, error) {
-	if max <= 0 || max > 100 {
-		max = 100
-	}
-	data, err := c.do("GET", fmt.Sprintf("/rest/api/3/issue/%s/comment?orderBy=created&maxResults=%d", url.PathEscape(key), max), nil)
-	if err != nil {
+	if err := json.Unmarshal(data, &issue); err != nil {
 		return nil, err
 	}
+	if hasCustom(fields) {
+		var extra rawIssue
+		if err := json.Unmarshal(data, &extra); err != nil {
+			return nil, err
+		}
+		issue.Custom = extra.custom(fields)
+	}
+	return &issue, nil
+}
 
-	var result CommentsResult
-	return &result, json.Unmarshal(data, &result)
+type rawIssue struct {
+	Fields map[string]json.RawMessage `json:"fields"`
+}
+
+func hasCustom(fields []string) bool {
+	for _, name := range fields {
+		if strings.HasPrefix(name, "customfield_") {
+			return true
+		}
+	}
+	return false
+}
+func (r rawIssue) custom(fields []string) map[string]json.RawMessage {
+	values := make(map[string]json.RawMessage)
+	for _, name := range fields {
+		if strings.HasPrefix(name, "customfield_") {
+			values[name] = r.Fields[name]
+		}
+	}
+	return values
+}
+
+// GetComments returns up to max comments, oldest first. The default is 100.
+func (c *Client) GetComments(key string, max int) (*CommentsResult, error) {
+	if max <= 0 {
+		max = 100
+	}
+	return c.readComments(key, max)
+}
+
+// GetAllComments includes every page. Never use a partial thread to select
+// a comment for editing, even if a later page is empty or fails to load.
+func (c *Client) GetAllComments(key string) (*CommentsResult, error) {
+	return c.readComments(key, 0)
+}
+
+func (c *Client) readComments(key string, limit int) (*CommentsResult, error) {
+	var out CommentsResult
+	seen := make(map[string]bool)
+	for {
+		offset := len(out.Comments)
+		size := 100
+		if limit > 0 {
+			size = min(size, limit-offset)
+		}
+		path := fmt.Sprintf("/rest/api/3/issue/%s/comment?orderBy=created&startAt=%d&maxResults=%d", url.PathEscape(key), offset, size)
+		data, err := c.do("GET", path, nil)
+		if err != nil {
+			return nil, err
+		}
+		var page CommentsResult
+		if err := json.Unmarshal(data, &page); err != nil {
+			return nil, err
+		}
+		if offset > 0 && page.Total != out.Total {
+			return nil, fmt.Errorf("comment list changed or incomplete on %s, retry the read", key)
+		}
+		out.Total = page.Total
+		for _, cm := range page.Comments {
+			if cm.ID == "" {
+				return nil, fmt.Errorf("missing comment ID on %s", key)
+			}
+			if seen[cm.ID] {
+				return nil, fmt.Errorf("repeated comment %s on %s, retry the read", cm.ID, key)
+			}
+			seen[cm.ID] = true
+			out.Comments = append(out.Comments, cm)
+			if limit > 0 && len(out.Comments) == limit {
+				return &out, nil
+			}
+		}
+		if len(out.Comments) >= out.Total {
+			return &out, nil
+		}
+		if len(page.Comments) == 0 {
+			return nil, fmt.Errorf("incomplete comment list on %s", key)
+		}
+	}
 }
 
 // GetComment fetches a single comment by ID.
@@ -429,7 +565,8 @@ func (c *Client) AddCommentResult(key, body string) (*Comment, error) {
 // parentId (400) or silently drops it (returns empty parentId), it falls back
 // gracefully by quoting the parent comment, mentioning its author, and linking
 // to ?focusedCommentId=<parentID>.
-// Returns (createdComment, nativeThreaded, error).
+// A non-nil comment alongside an error means the POST already succeeded.
+// Report the partial result without retrying the POST.
 func (c *Client) ReplyToComment(key, parentID, body string) (*Comment, bool, error) {
 	adf, err := c.MarkdownToADFForIssue(key, body)
 	if err != nil {
@@ -452,24 +589,31 @@ func (c *Client) ReplyToComment(key, parentID, body string) (*Comment, bool, err
 		// Jira accepted the POST but silently stripped parentId (flat comment).
 		// Enrich the created comment in place with a quote + mention of the parent
 		// so there are no duplicate comments and thread context is preserved.
-		if created.ID != "" {
-			if parent, perr := c.GetComment(key, parentID); perr == nil {
-				quoted := formatQuotedReply(c.BrowseURL(key), parent, body)
-				_ = c.EditComment(key, created.ID, quoted)
-			}
+		if created.ID == "" {
+			return &created, false, fmt.Errorf("Jira did not return a comment ID")
+		}
+		parent, err := c.GetComment(key, parentID)
+		if err != nil {
+			return &created, false, fmt.Errorf("cannot read parent %s: %w", parentID, err)
+		}
+		quoted := formatQuotedReply(c.BrowseURL(key), parent, body)
+		if err := c.EditComment(key, created.ID, quoted); err != nil {
+			return &created, false, fmt.Errorf("cannot add the quote: %w", err)
 		}
 		return &created, false, nil
 	}
 
-	// If Jira rejected parentId with 400, fall back to a quoted reply.
-	if !strings.Contains(err.Error(), "jira API error 400") {
+	// Only fall back when the rejected field was parentId. Do not silently
+	// post a standalone comment when its parent is missing or inaccessible.
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != 400 || !strings.Contains(strings.ToLower(apiErr.Message), "parentid") {
 		return nil, false, err
 	}
-	quotedBody := body
-	if parent, perr := c.GetComment(key, parentID); perr == nil {
-		quotedBody = formatQuotedReply(c.BrowseURL(key), parent, body)
+	parent, err := c.GetComment(key, parentID)
+	if err != nil {
+		return nil, false, fmt.Errorf("cannot read parent %s: %w", parentID, err)
 	}
-	created, err := c.AddCommentResult(key, quotedBody)
+	created, err := c.AddCommentResult(key, formatQuotedReply(c.BrowseURL(key), parent, body))
 	return created, false, err
 }
 
@@ -588,7 +732,8 @@ func (c *Client) AssignIssue(key, accountID string) error {
 	return err
 }
 
-func (c *Client) CreateIssue(projectKey, issueType, summary, parentKey, description, dueDate string) (*Issue, error) {
+// CreateFields validates the same payload for a preview and a real create.
+func (c *Client) CreateFields(projectKey, issueType, summary, parentKey, description, dueDate string) (map[string]any, error) {
 	fields := map[string]interface{}{
 		"project":   map[string]string{"key": projectKey},
 		"issuetype": map[string]string{"name": issueType},
@@ -608,7 +753,15 @@ func (c *Client) CreateIssue(projectKey, issueType, summary, parentKey, descript
 		fields["duedate"] = dueDate
 	}
 
-	data, err := c.do("POST", "/rest/api/3/issue", map[string]interface{}{"fields": fields})
+	return fields, nil
+}
+
+func (c *Client) CreateIssue(projectKey, issueType, summary, parentKey, description, dueDate string) (*Issue, error) {
+	fields, err := c.CreateFields(projectKey, issueType, summary, parentKey, description, dueDate)
+	if err != nil {
+		return nil, err
+	}
+	data, err := c.do("POST", "/rest/api/3/issue", map[string]any{"fields": fields})
 	if err != nil {
 		return nil, err
 	}

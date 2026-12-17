@@ -95,11 +95,6 @@ Examples:
 			description = tpl.Body
 		}
 
-		issue, err := client.CreateIssue(cfg.Project, issueType, summary, parentKey, description, createDue)
-		if err != nil {
-			return fmt.Errorf("failed to create issue: %w", err)
-		}
-
 		// Post-creation: apply labels, priority, assignee, components
 		// (fields the create endpoint doesn't take, or that come from templates)
 		labels := pickLabels(createLabels, tpl)
@@ -120,6 +115,18 @@ Examples:
 			}
 			fields["components"] = comps
 		}
+		if previewing(cmd) {
+			planned, err := client.CreateFields(cfg.Project, issueType, summary, parentKey, description, createDue)
+			if err != nil {
+				return err
+			}
+			return preview(cmd, cfg.Project, map[string]any{"fields": planned, "afterCreation": fields, "assignee": createAssignee})
+		}
+		issue, err := client.CreateIssue(cfg.Project, issueType, summary, parentKey, description, createDue)
+		if err != nil {
+			return fmt.Errorf("failed to create issue: %w", err)
+		}
+
 		if len(fields) > 0 {
 			if err := client.EditIssue(issue.Key, fields); err != nil {
 				fmt.Fprintf(cmd.ErrOrStderr(), "warning: created %s but failed to apply labels/priority/components: %v\n", issue.Key, err)

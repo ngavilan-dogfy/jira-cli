@@ -52,13 +52,17 @@ Examples:
 		clauses = append(clauses, fmt.Sprintf("updated >= \"%s\"", since))
 		jql := strings.Join(clauses, " AND ") + " ORDER BY updated DESC"
 
-		result, err := client.Search(jql, inboxLimit)
+		sel, err := readSelection(cmd)
+		if err != nil {
+			return err
+		}
+		result, err := sel.search(jql, inboxLimit, listFields)
 		if err != nil {
 			return fmt.Errorf("search failed: %w", err)
 		}
 
-		if inboxJSON {
-			return printJSON(issuesToJSON(result.Issues))
+		if inboxJSON || sel.active() {
+			return sel.printList(result.Issues)
 		}
 
 		if len(result.Issues) == 0 {
@@ -84,5 +88,6 @@ func init() {
 	inboxCmd.Flags().BoolVar(&inboxJSON, "json", false, "Output as JSON")
 	inboxCmd.Flags().BoolVar(&inboxPlain, "plain", false, "Force TSV output")
 	inboxCmd.Flags().BoolVar(&inboxMine, "mine", false, "Only issues assigned to me")
+	addSelection(inboxCmd)
 	rootCmd.AddCommand(inboxCmd)
 }

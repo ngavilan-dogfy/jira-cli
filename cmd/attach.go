@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/ngavilan-dogfy/jira-cli/ui"
 
@@ -30,13 +29,12 @@ Examples:
 		key := normalizeKey(args[0])
 		files := args[1:]
 
-		// Validate files exist before uploading anything
-		for _, f := range files {
-			if _, err := os.Stat(f); err != nil {
-				return fmt.Errorf("file not accessible: %s: %w", f, err)
-			}
+		if err := validateFiles(files); err != nil {
+			return err
 		}
-
+		if previewing(cmd) {
+			return preview(cmd, key, map[string]any{"files": files})
+		}
 		atts, err := client.AddAttachment(key, files)
 		if err != nil {
 			return fmt.Errorf("failed to upload attachments: %w", err)

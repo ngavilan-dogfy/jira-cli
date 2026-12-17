@@ -64,6 +64,9 @@ Examples:
 			name = strings.TrimRight(name, "-")
 		}
 
+		if previewing(cmd) {
+			return preview(cmd, key, map[string]any{"name": name, "checkout": branchCheckout && !branchPrint, "push": branchPush && !branchPrint})
+		}
 		if branchPrint {
 			fmt.Println(name)
 			return nil

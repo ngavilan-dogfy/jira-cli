@@ -55,13 +55,16 @@ Examples:
 			}
 		}
 
+		if len(targets) == 0 {
+			return fmt.Errorf("--status must include a non-empty status")
+		}
 		started := time.Now()
 		if isTTY() && !waitJSON {
 			fmt.Println(ui.Dimmed.Render(fmt.Sprintf("  waiting %s for %s to reach: %s", waitTimeout, key, strings.Join(targets, ", "))))
 		}
 
 		final, err := client.PollStatus(key, targets, waitTimeout, waitPoll)
-		elapsed := time.Since(started).Round(time.Second)
+		elapsed := time.Since(started).Round(time.Millisecond)
 
 		if err != nil {
 			if errors.Is(err, jira.ErrPollTimeout) {
@@ -76,10 +79,11 @@ Examples:
 					})
 				} else if isTTY() {
 					fmt.Println(ui.ErrorStyle.Render(fmt.Sprintf("  TIMEOUT  %s is %q after %s", key, final, elapsed)))
-				} else {
-					fmt.Fprintln(cmd.ErrOrStderr(), err)
 				}
-				return errTimeout
+				if waitJSON || isTTY() {
+					return quietError{errTimeout}
+				}
+				return fmt.Errorf("%w: %s is %q after %s", errTimeout, key, final, elapsed)
 			}
 			return err
 		}

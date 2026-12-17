@@ -15,6 +15,7 @@ import (
 
 var (
 	batchDryRun      bool
+	batchJSON        bool
 	batchConcurrency int
 )
 
@@ -54,12 +55,18 @@ Examples:
 			return err
 		}
 
-		keys := parseBatchKeys(cmd.InOrStdin())
+		keys, err := parseBatchKeys(cmd.InOrStdin())
+		if err != nil {
+			return fmt.Errorf("cannot read batch input: %w", err)
+		}
 		if len(keys) == 0 {
 			return fmt.Errorf("no issue keys received from stdin")
 		}
 
 		if batchDryRun {
+			if batchJSON {
+				return preview(cmd, "", map[string]any{"keys": keys, "action": action, "args": args[1:]})
+			}
 			desc := strings.Join(args, " ")
 			for _, key := range keys {
 				fmt.Printf("DRY-RUN %s: %s\n", key, desc)
@@ -105,7 +112,17 @@ Examples:
 		wg.Wait()
 
 		var errCount int
+		var results []map[string]any
 		for i, key := range keys {
+			if batchJSON {
+				result := map[string]any{"key": key, "ok": errs[i] == nil}
+				if errs[i] != nil {
+					errCount++
+					result["error"] = commandError(errs[i])["error"]
+				}
+				results = append(results, result)
+				continue
+			}
 			if errs[i] != nil {
 				errCount++
 				fmt.Fprintf(os.Stderr, "ERR %s: %s\n", key, errs[i])
@@ -114,11 +131,16 @@ Examples:
 			}
 		}
 
+		if batchJSON {
+			if err := printJSON(results); err != nil {
+				return err
+			}
+		}
 		if errCount > 0 {
 			return fmt.Errorf("%d of %d operations failed", errCount, len(keys))
 		}
 
-		if isTTY() {
+		if isTTY() && !batchJSON {
 			fmt.Fprintln(os.Stderr, ui.SuccessStyle.Render(fmt.Sprintf("  OK  %d issues processed", len(keys))))
 		}
 		return nil
@@ -154,8 +176,9 @@ func validateBatchAction(action string, rest []string) error {
 	return nil
 }
 
-func parseBatchKeys(r io.Reader) []string {
+func parseBatchKeys(r io.Reader) ([]string, error) {
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(nil, 1024*1024)
 	var keys []string
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -173,7 +196,11 @@ func parseBatchKeys(r io.Reader) []string {
 		}
 		keys = append(keys, normalizeKey(fields[0]))
 	}
-	return keys
+	// A partial list must never reach the worker pool.
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
 }
 
 func runBatchAction(key, action string, rest []string, myselfID string) error {
@@ -215,5 +242,6 @@ func batchMove(key, target string) error {
 func init() {
 	batchCmd.Flags().BoolVar(&batchDryRun, "dry-run", false, "Print actions that would run without making API calls")
 	batchCmd.Flags().IntVarP(&batchConcurrency, "concurrency", "j", 4, "Number of concurrent API workers")
+	batchCmd.Flags().BoolVar(&batchJSON, "json", false, "Output JSON including per-issue errors")
 	rootCmd.AddCommand(batchCmd)
 }

@@ -130,6 +130,9 @@ Examples:
 			return fmt.Errorf("no fields to update — use --summary, --description, --priority, --labels, --type, --due, or --field")
 		}
 
+		if previewing(cmd) {
+			return preview(cmd, key, fields)
+		}
 		if err := client.EditIssue(key, fields); err != nil {
 			return fmt.Errorf("failed to update issue: %w", err)
 		}

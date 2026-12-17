@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/ngavilan-dogfy/jira-cli/jira"
 
@@ -30,8 +31,8 @@ Formats:
   jsonl (default)  One JSON object per line (same shape as 'jira show --json')
   md               Markdown document per issue, separated by '---'
 
-Use --comments to also fetch each issue's comments (one extra API call
-per issue — slower on large exports).
+Use --comments to fetch all pages of comments for each issue. If a
+page fails, export stops with a non-zero exit code. Discard partial output.
 
 Examples:
   jira export -n 500 > backlog.jsonl                 # whole project
@@ -44,7 +45,27 @@ Examples:
 			jql = fmt.Sprintf("project = %s ORDER BY updated DESC", cfg.Project)
 		}
 
-		result, err := client.Search(jql, exportLimit)
+		sel, err := readSelection(cmd)
+		if err != nil {
+			return err
+		}
+		if exportFormat != "jsonl" && exportFormat != "md" && exportFormat != "markdown" {
+			return fmt.Errorf("unknown format %q", exportFormat)
+		}
+		if sel.active() && exportFormat != "jsonl" {
+			return fmt.Errorf("--fields and --compact require JSONL export")
+		}
+		if exportComments && sel.compact && !cmd.Flags().Changed("fields") {
+			sel.names = append(sel.names, "comments")
+		}
+		includeComments := exportComments
+		if sel.active() {
+			includeComments = sel.wants("comments")
+			if exportComments && !includeComments {
+				return fmt.Errorf("include comments in --fields when using --comments")
+			}
+		}
+		result, err := sel.search(jql, exportLimit, nil)
 		if err != nil {
 			return err
 		}
@@ -55,35 +76,69 @@ Examples:
 			fmt.Fprintf(os.Stderr, "note: more issues available than the -n %d limit\n", exportLimit)
 		}
 
-		for i := range result.Issues {
-			issue := &result.Issues[i]
-
-			var comments *jira.CommentsResult
-			if exportComments {
-				if c, err := client.GetComments(issue.Key, 100); err == nil {
-					comments = c
-				}
-			}
-			detail := buildIssueDetailJSON(issue, comments)
-
-			switch exportFormat {
-			case "jsonl":
-				line, err := json.Marshal(detail)
+		// A small fixed window bounds concurrency and retained comment data.
+		// Write in search order even when later responses arrive first.
+		for start := 0; start < len(result.Issues); start += exportWindow {
+			end := min(start+exportWindow, len(result.Issues))
+			issues := result.Issues[start:end]
+			var comments [exportWindow]*jira.CommentsResult
+			if includeComments {
+				comments, err = loadExportComments(client, issues)
 				if err != nil {
 					return err
 				}
-				fmt.Println(string(line))
-			case "md", "markdown":
-				fmt.Println(renderExportMarkdown(detail))
-				if i < len(result.Issues)-1 {
-					fmt.Println("---")
+			}
+			for i := range issues {
+				detail := buildIssueDetailJSON(&issues[i], comments[i])
+				switch exportFormat {
+				case "jsonl":
+					v, err := sel.project(detail, &issues[i])
+					if err != nil {
+						return err
+					}
+					line, err := json.Marshal(v)
+					if err != nil {
+						return err
+					}
+					if _, err := fmt.Println(string(line)); err != nil {
+						return err
+					}
+				case "md", "markdown":
+					if _, err := fmt.Println(renderExportMarkdown(detail)); err != nil {
+						return err
+					}
+					if start+i < len(result.Issues)-1 {
+						if _, err := fmt.Println("---"); err != nil {
+							return err
+						}
+					}
+				default:
+					return fmt.Errorf("unknown format %q — supported: jsonl, md", exportFormat)
 				}
-			default:
-				return fmt.Errorf("unknown format %q — supported: jsonl, md", exportFormat)
 			}
 		}
 		return nil
 	},
+}
+
+const exportWindow = 4
+
+// loadExportComments handles one bounded window. Do not fetch any later
+// windows if a comment page is inaccessible or incomplete.
+func loadExportComments(c *jira.Client, issues []jira.Issue) ([exportWindow]*jira.CommentsResult, error) {
+	var comments [exportWindow]*jira.CommentsResult
+	var errs [exportWindow]error
+	var wg sync.WaitGroup
+	for i := range issues {
+		wg.Go(func() { comments[i], errs[i] = c.GetAllComments(issues[i].Key) })
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			return comments, fmt.Errorf("export incomplete, cannot read comments on %s: %w", issues[i].Key, err)
+		}
+	}
+	return comments, nil
 }
 
 func renderExportMarkdown(d issueDetailJSON) string {
@@ -136,6 +191,7 @@ func init() {
 	exportCmd.Flags().StringVar(&exportJQL, "jql", "", "JQL query (default: whole project, most recently updated first)")
 	exportCmd.Flags().IntVarP(&exportLimit, "limit", "n", 200, "Maximum issues to export")
 	exportCmd.Flags().StringVar(&exportFormat, "format", "jsonl", "Output format: jsonl or md")
-	exportCmd.Flags().BoolVar(&exportComments, "comments", false, "Include comments (one extra API call per issue)")
+	exportCmd.Flags().BoolVar(&exportComments, "comments", false, "Include comments (one extra API call per page of comments)")
+	addSelection(exportCmd)
 	rootCmd.AddCommand(exportCmd)
 }

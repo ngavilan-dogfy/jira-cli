@@ -27,11 +27,11 @@ type contextExtras struct {
 }
 
 var contextCmd = &cobra.Command{
-	Use:     "context <issue-key>",
+	Use:     "context <issue-key> [issue-key...]",
 	Aliases: []string{"ctx"},
 	Short:   "Full issue context in one call (optimized for AI agents)",
 	Long: `Aggregate everything about an issue in a single command: fields,
-description, all comments (chronological), linked issues, subtasks,
+description, comments (oldest first, default limit 100), linked issues, subtasks,
 attachments, change history, available transitions, remote links
 (Confluence/web), watchers, worklogs, linked development info (GitHub
 branches/PRs/commits) — and, for epics, their child issues.
@@ -41,125 +41,168 @@ ticket with one call instead of chaining show + history + transitions.
 
 Output:
   • default → a markdown document (ideal to paste into an LLM prompt)
-  • --json  → one structured JSON object with everything
+  • --json  → one object for a single key, or an ordered array for several
+  • --compact or --fields → JSON with only the requested data
 
 Examples:
   jira context PROJ-100               # markdown context dump
   jira context PROJ-100 --json        # same, structured
   jira context PROJ-100 --history 0   # skip change history
   jira context PROJ-100 --fast        # core data only (fewer API calls)
-  jira ctx 100                        # shorthand key + alias`,
-	Args: cobra.ExactArgs(1),
+  jira ctx 100                        # shorthand key + alias
+  jira ctx 100 101 --compact          # short summaries in input order
+  jira ctx 100 --fields key,status,availableTransitions`,
+	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		key := normalizeKey(args[0])
-
-		issue, err := client.GetIssue(key)
+		sel, err := readSelection(cmd)
 		if err != nil {
-			return fmt.Errorf("failed to get issue: %w", err)
+			return err
 		}
-
-		var (
-			wg             sync.WaitGroup
-			comments       = &jira.CommentsResult{}
-			commentsErr    error
-			history        []jira.Changelog
-			historyErr     error
-			transitions    []jira.Transition
-			transitionsErr error
-			children       []jira.Issue
-			extras         contextExtras
-		)
-
-		if contextCommentsMax != 0 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				comments, commentsErr = client.GetComments(key, contextCommentsMax)
-			}()
+		if contextCommentsMax < 0 || contextHistoryMax < 0 {
+			return fmt.Errorf("--comments and --history must be zero or positive")
 		}
-
-		if contextHistoryMax > 0 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				history, historyErr = client.GetChangelog(key, contextHistoryMax)
-			}()
-		}
-
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			transitions, transitionsErr = client.GetTransitions(key)
-		}()
-
-		if strings.EqualFold(issue.Fields.IssueType.Name, "Epic") {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if result, err := client.Search(fmt.Sprintf("parent = %s ORDER BY statusCategory ASC, updated DESC", key), 100); err == nil {
-					children = result.Issues
-				}
-			}()
-		}
-
-		// Best-effort enrichment: any of these failing (permissions, no
-		// integration installed...) must not break the context dump.
-		if !contextFast {
-			wg.Add(3)
-			go func() {
-				defer wg.Done()
-				if links, err := client.GetRemoteLinks(key); err == nil {
-					extras.remoteLinks = links
-				}
-			}()
-			go func() {
-				defer wg.Done()
-				if w, err := client.GetWatchers(key); err == nil {
-					extras.watchers = w
-				}
-			}()
-			go func() {
-				defer wg.Done()
-				if wl, err := client.GetWorklogs(key, 20); err == nil {
-					extras.worklogs = wl
-				}
-			}()
-			if issue.ID != "" {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					if dev, err := client.GetDevStatus(issue.ID); err == nil {
-						extras.dev = dev
-					}
-				}()
+		if sel.active() {
+			if contextFast && (sel.wants("remoteLinks") || sel.wants("watchers") || sel.wants("worklogs") || sel.wants("development")) {
+				return fmt.Errorf("remove --fast to request remoteLinks, watchers, worklogs or development")
+			}
+			if contextCommentsMax == 0 && (sel.wants("comments") || sel.wants("commentsTotal")) {
+				return fmt.Errorf("cannot select comments with --comments 0")
+			}
+			if contextHistoryMax == 0 && sel.wants("history") {
+				return fmt.Errorf("cannot select history with --history 0")
 			}
 		}
-
-		wg.Wait()
-
-		if commentsErr != nil {
-			return fmt.Errorf("failed to get comments: %w", commentsErr)
+		asJSON := contextJSONFlag || sel.active()
+		rows := make([]contextRow, len(args))
+		// Bound fan-out and preserve the input order, including short keys
+		// and pasted links. Never emit a partial JSON array on failure.
+		for start := 0; start < len(args); start += 3 {
+			end := min(start+3, len(args))
+			var wg sync.WaitGroup
+			for i := start; i < end; i++ {
+				wg.Go(func() { rows[i] = loadContext(normalizeKey(args[i]), sel, asJSON) })
+			}
+			wg.Wait()
+			for _, r := range rows[start:end] {
+				if r.err != nil {
+					return fmt.Errorf("%s: %w", r.key, r.err)
+				}
+			}
 		}
-		if historyErr != nil {
-			return fmt.Errorf("failed to get history: %w", historyErr)
+		values := make([]any, len(rows))
+		for i, r := range rows {
+			if r.warning != "" {
+				fmt.Fprintln(cmd.ErrOrStderr(), r.warning)
+			}
+			if asJSON {
+				values[i] = r.value
+			} else {
+				if i > 0 {
+					fmt.Println("\n---")
+				}
+				fmt.Print(r.markdown)
+			}
 		}
-		if transitionsErr != nil {
-			return fmt.Errorf("failed to get transitions: %w", transitionsErr)
+		if !asJSON {
+			return nil
 		}
-
-		if contextJSONFlag {
-			return printJSON(buildContextJSON(issue, comments, history, transitions, children, extras))
+		if len(values) == 1 {
+			return sel.print(values[0])
 		}
-
-		fmt.Print(renderContextMarkdown(issue, comments, history, transitions, children, extras))
-		return nil
+		return sel.print(values)
 	},
+}
+
+type contextRow struct {
+	key, warning, markdown string
+	value                  any
+	err                    error
+}
+
+func loadContext(key string, sel selection, asJSON bool) contextRow {
+	row := contextRow{key: key}
+	var wg sync.WaitGroup
+	comments := &jira.CommentsResult{}
+	var history []jira.Changelog
+	var transitions []jira.Transition
+	var children []jira.Issue
+	var extras contextExtras
+	var commentsErr, historyErr, transitionsErr, childrenErr, remoteErr, watchersErr, worklogsErr, devErr error
+	if contextCommentsMax > 0 && (sel.wants("comments") || sel.wants("commentsTotal")) {
+		limit := contextCommentsMax
+		if !sel.wants("comments") {
+			limit = 1
+		}
+		wg.Go(func() { comments, commentsErr = client.GetComments(key, limit) })
+	}
+	if contextHistoryMax > 0 && sel.wants("history") {
+		wg.Go(func() { history, historyErr = client.GetChangelog(key, contextHistoryMax) })
+	}
+	if sel.wants("availableTransitions") {
+		wg.Go(func() { transitions, transitionsErr = client.GetTransitions(key) })
+	}
+	issue, err := sel.issue(key)
+	if err != nil {
+		wg.Wait()
+		row.err = fmt.Errorf("failed to get issue: %w", err)
+		return row
+	}
+	if sel.wants("children") && strings.EqualFold(issue.Fields.IssueType.Name, "Epic") {
+		wg.Go(func() {
+			result, err := client.SearchFields(fmt.Sprintf("parent = %s ORDER BY statusCategory ASC, updated DESC", issue.Key), 100, "summary", "status", "issuetype")
+			if err == nil {
+				children = result.Issues
+			} else {
+				childrenErr = err
+			}
+		})
+	}
+	if !contextFast {
+		if sel.wants("remoteLinks") {
+			wg.Go(func() { extras.remoteLinks, remoteErr = client.GetRemoteLinks(key) })
+		}
+		if sel.wants("watchers") {
+			wg.Go(func() { extras.watchers, watchersErr = client.GetWatchers(key) })
+		}
+		if sel.wants("worklogs") {
+			wg.Go(func() { extras.worklogs, worklogsErr = client.GetWorklogs(key, 20) })
+		}
+		if sel.wants("development") && issue.ID != "" {
+			wg.Go(func() { extras.dev, devErr = client.GetDevStatus(issue.ID) })
+		}
+	}
+	wg.Wait()
+	for _, v := range []struct {
+		name     string
+		err      error
+		optional bool
+	}{
+		{"comments", commentsErr, false}, {"history", historyErr, false}, {"transitions", transitionsErr, false},
+		{"children", childrenErr, true}, {"remote links", remoteErr, true}, {"watchers", watchersErr, true},
+		{"worklogs", worklogsErr, true}, {"development", devErr, true},
+	} {
+		if v.err != nil && (!v.optional || sel.active()) {
+			row.err = fmt.Errorf("failed to get %s: %w", v.name, v.err)
+			return row
+		}
+	}
+	if sel.wants("comments") && comments.Total > len(comments.Comments) {
+		row.warning = fmt.Sprintf("note: %s showing %d of %d comments, use --comments %d for the full thread", key, len(comments.Comments), comments.Total, comments.Total)
+	}
+	if asJSON {
+		out := buildContextJSON(issue, comments, history, transitions, children, extras)
+		row.value, row.err = sel.project(out, issue)
+	} else {
+		row.markdown = renderContextMarkdown(issue, comments, history, transitions, children, extras)
+	}
+	return row
 }
 
 // --- JSON output ---
 
 type contextOutJSON struct {
 	issueDetailJSON
+	CommentsTotal        int                `json:"commentsTotal,omitempty"`
 	Children             []relatedIssueJSON `json:"children,omitempty"`
 	History              []historyEventJSON `json:"history,omitempty"`
 	AvailableTransitions []transitionJSON   `json:"availableTransitions,omitempty"`
@@ -198,6 +241,9 @@ type transitionJSON struct {
 
 func buildContextJSON(issue *jira.Issue, comments *jira.CommentsResult, history []jira.Changelog, transitions []jira.Transition, children []jira.Issue, extras contextExtras) contextOutJSON {
 	out := contextOutJSON{issueDetailJSON: buildIssueDetailJSON(issue, comments)}
+	if comments != nil {
+		out.CommentsTotal = comments.Total
+	}
 
 	for _, c := range children {
 		out.Children = append(out.Children, relatedIssueJSON{
@@ -463,5 +509,6 @@ func init() {
 	contextCmd.Flags().IntVar(&contextHistoryMax, "history", 20, "Max change-history events to include (0 to skip)")
 	contextCmd.Flags().IntVar(&contextCommentsMax, "comments", 100, "Max comments to include (0 to skip)")
 	contextCmd.Flags().BoolVar(&contextFast, "fast", false, "Skip remote links, watchers, worklogs and dev info (fewer API calls)")
+	addSelection(contextCmd)
 	rootCmd.AddCommand(contextCmd)
 }

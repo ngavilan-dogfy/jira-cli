@@ -96,13 +96,17 @@ Examples:
 			jql = buildListJQL()
 		}
 
-		result, err := client.Search(jql, listLimit)
+		sel, err := readSelection(cmd)
+		if err != nil {
+			return err
+		}
+		result, err := sel.search(jql, listLimit, listFields)
 		if err != nil {
 			return err
 		}
 
-		if listJSON {
-			return printJSON(issuesToJSON(result.Issues))
+		if listJSON || sel.active() {
+			return sel.printList(result.Issues)
 		}
 
 		if len(result.Issues) == 0 {
@@ -121,6 +125,9 @@ Examples:
 		return printIssuesTable(result)
 	},
 }
+
+// Shared by ls and inbox, including all fields needed for JSON output.
+var listFields = []string{"summary", "status", "priority", "issuetype", "assignee", "parent", "created", "updated", "duedate", "labels"}
 
 func effectiveListProject() string {
 	if listProject != "" {
@@ -323,8 +330,7 @@ func printIssuesTSV(issues []jira.Issue) error {
 			issue.Fields.Summary,
 		})
 	}
-	printTSV(headers, rows)
-	return nil
+	return printTSV(headers, rows)
 }
 
 // --- Rich table output (TTY) ---
@@ -448,5 +454,6 @@ func init() {
 	listCmd.Flags().StringVar(&listSprint, "sprint", "", "Filter by sprint: current, future, sprint ID, or sprint name")
 	listCmd.Flags().StringVar(&listView, "view", "", "Run a saved JQL view from your profile")
 	listCmd.Flags().StringVarP(&listProject, "project", "p", "", "Query another project (default: configured project)")
+	addSelection(listCmd)
 	rootCmd.AddCommand(listCmd)
 }

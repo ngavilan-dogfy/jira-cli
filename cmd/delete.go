@@ -45,6 +45,9 @@ Examples:
 			return fmt.Errorf("failed to get issue: %w", err)
 		}
 
+		if previewing(cmd) {
+			return preview(cmd, key, map[string]any{"summary": issue.Fields.Summary, "delete": true})
+		}
 		if !deleteConfirm {
 			if !isTTY() {
 				return fmt.Errorf("refusing to delete without confirmation in non-interactive mode — use --confirm")

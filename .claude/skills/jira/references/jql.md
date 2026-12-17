@@ -20,6 +20,18 @@ jira ls -p OTHER -a --json            # query another project
 jira --profile work ls --json         # query another profile
 ```
 
+## Focused reads
+
+`ls`, `inbox`, `show`, `context` and JSONL `export` support `--compact` and
+`--fields`. Both imply JSON. Use output names from the command's help or raw
+`customfield_<id>` values discovered with `jira fields`. Select `key` if you
+need to associate results with tickets. Missing values appear as null.
+`--compact` alone includes key, summary, status, type, priority and assignee.
+With `--fields` it removes whitespace and keeps only the requested fields.
+
+`users`, `fields` and `priorities` cache successful reads for five minutes.
+Refresh with `--refresh` or skip local reads and writes with `--no-cache`.
+
 ## Common JQL recipes
 
 | Goal | JQL |

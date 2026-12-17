@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 
+	"github.com/ngavilan-dogfy/jira-cli/jira"
 	"github.com/ngavilan-dogfy/jira-cli/ui"
 
 	"github.com/spf13/cobra"
@@ -29,7 +30,13 @@ Examples:
   jira users | grep "Ana"                        # find a user
   jira assign PROJ-100 $(jira users | grep Ana | awk '{print $1}')`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		users, err := client.SearchUsers(cfg.Project)
+		users, err := cachedMetadata(cmd, func() ([]jira.UserField, error) {
+			users, err := client.SearchUsers(cfg.Project)
+			for i := range users {
+				users[i].EmailAddress = ""
+			}
+			return users, err
+		})
 		if err != nil {
 			return fmt.Errorf("failed to list users: %w", err)
 		}
@@ -52,8 +59,7 @@ Examples:
 			for _, u := range users {
 				rows = append(rows, []string{u.AccountID, u.DisplayName})
 			}
-			printTSV(headers, rows)
-			return nil
+			return printTSV(headers, rows)
 		}
 
 		if len(users) == 0 {
@@ -73,5 +79,6 @@ Examples:
 
 func init() {
 	usersCmd.Flags().BoolVar(&usersJSON, "json", false, "Output as JSON")
+	addCacheFlags(usersCmd)
 	rootCmd.AddCommand(usersCmd)
 }

@@ -48,16 +48,26 @@ Examples:
 		}
 
 		desc := buildPRDescription(pr)
+		if previewing(cmd) {
+			return preview(cmd, cfg.Project, map[string]any{"summary": summary, "type": fromPRType, "description": desc, "priority": fromPRPriority, "addLink": !fromPRNoLink, "pr": pr.URL})
+		}
 		issue, err := client.CreateIssue(cfg.Project, fromPRType, summary, "", desc, "")
 		if err != nil {
 			return fmt.Errorf("failed to create issue: %w", err)
 		}
 
+		if fromPRPriority != "" {
+			if err := client.EditIssue(issue.Key, map[string]any{"priority": map[string]string{"name": fromPRPriority}}); err != nil {
+				return fmt.Errorf("created %s but could not apply priority: %w", issue.Key, err)
+			}
+		}
 		if !fromPRNoLink {
 			// Best-effort: add a comment pointing back to the PR (Jira will detect
 			// the URL and offer a smart link).
 			body := fmt.Sprintf("Related GitHub PR: %s", pr.URL)
-			_ = client.AddComment(issue.Key, body)
+			if err := client.AddComment(issue.Key, body); err != nil {
+				return fmt.Errorf("created %s but could not link the PR: %w", issue.Key, err)
+			}
 		}
 
 		if fromPRJSON {
